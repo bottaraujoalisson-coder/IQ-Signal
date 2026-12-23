@@ -62,6 +62,8 @@ MAX_SIGNALS = 100
 STREAM_INIT_DELAY_SEC = 0.15
 MONITOR_INTERVAL_SEC = 2.0
 BALANCE_SYNC_INTERVAL_SEC = 10.0
+ORDER_ATTEMPT_TIMEOUT_SEC = 4.5
+ORDER_LOCK_TIMEOUT_SEC = 6.0
 GZIP_MIN_BYTES = 1024
 
 DEFAULT_FALLBACK_ASSETS = [
@@ -782,17 +784,53 @@ def _is_valid_order_id(oid: Any) -> bool:
     return True
 
 
+def _call_with_timeout(fn: Any, timeout_sec: float) -> tuple[bool, Any, Optional[Exception]]:
+    """
+    Executa chamadas síncronas da `iqoptionapi==7.1.1` em thread daemon com timeout rígido.
+    Impede travamentos infinitos internos da biblioteca (`while buy_order_id is None: pass`
+    ou `while digital_option_placed_id is None: pass`) quando um ativo (ex.: cripto/CFD)
+    não aceita opções Binárias ou Digitais no momento.
+    Retorna `(completed, value, exception)`.
+    """
+    done = threading.Event()
+    box: dict[str, Any] = {"val": None, "err": None}
+
+    def _runner() -> None:
+        try:
+            box["val"] = fn()
+        except Exception as exc:
+            box["err"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    if not done.wait(max(0.2, float(timeout_sec))):
+        return False, None, None
+    return True, box["val"], box["err"]
+
+
 def _ensure_iq_session_ready(api: Any, account_mode: str) -> tuple[bool, str]:
     """Garante que o WebSocket da IQ Option está ativo e sincronizado na conta correta."""
     try:
-        if hasattr(api, "check_connect") and not api.check_connect():
-            res = api.connect()
-            check = res[0] if isinstance(res, tuple) and len(res) >= 1 else bool(res)
-            if not check:
-                reason = res[1] if isinstance(res, tuple) and len(res) >= 2 else "Sessão desconectada."
-                return False, f"Falha ao reconectar na IQ Option: {reason}"
-            if hasattr(api, "change_balance"):
-                api.change_balance(account_mode)
+        if hasattr(api, "check_connect"):
+            ok_chk, is_conn, err_chk = _call_with_timeout(api.check_connect, 2.5)
+            if not ok_chk:
+                return False, "Tempo limite ao verificar conexão com a IQ Option."
+            if err_chk is not None:
+                return False, f"Erro ao verificar conexão com IQ Option: {err_chk}"
+            if not is_conn:
+                ok_rec, res, err_rec = _call_with_timeout(api.connect, 4.0)
+                if not ok_rec:
+                    return False, "Tempo limite ao reconectar na IQ Option."
+                if err_rec is not None:
+                    return False, f"Erro ao reconectar na IQ Option: {err_rec}"
+                check = res[0] if isinstance(res, tuple) and len(res) >= 1 else bool(res)
+                if not check:
+                    reason = res[1] if isinstance(res, tuple) and len(res) >= 2 else "Sessão desconectada."
+                    return False, f"Falha ao reconectar na IQ Option: {reason}"
+                if hasattr(api, "change_balance"):
+                    _call_with_timeout(lambda: api.change_balance(account_mode), 2.5)
         return True, ""
     except Exception as exc:
         return False, f"Erro ao verificar conexão com IQ Option: {exc}"
@@ -803,20 +841,29 @@ def _try_buy_binary(
 ) -> tuple[bool, Optional[str], str]:
     if not hasattr(api, "buy"):
         return False, None, "Método binary buy indisponível na biblioteca."
-    try:
-        res = api.buy(amount, iq_symbol, action, expiration_min)
-        if isinstance(res, tuple) and len(res) >= 2:
-            ok_buy, oid = res[0], res[1]
-            if ok_buy and _is_valid_order_id(oid):
-                return True, str(oid), ""
-            return False, None, str(oid or "Ordem binária recusada pela corretora.")
-        if _is_valid_order_id(res):
-            return True, str(res), ""
-        return False, None, f"Resposta inesperada em binary buy: {res}"
-    except KeyError:
-        return False, None, f"Ativo '{iq_symbol}' indisponível na modalidade Binária/Turbo (opcode ausente)."
-    except Exception as exc:
+    completed, res, exc = _call_with_timeout(
+        lambda: api.buy(amount, iq_symbol, action, expiration_min),
+        ORDER_ATTEMPT_TIMEOUT_SEC,
+    )
+    if not completed:
+        return (
+            False,
+            None,
+            f"Tempo limite ({ORDER_ATTEMPT_TIMEOUT_SEC:.1f}s) em Binária/Turbo — ativo '{iq_symbol}' fechado ou indisponível para opções.",
+        )
+    if exc is not None:
+        if isinstance(exc, KeyError):
+            return False, None, f"Ativo '{iq_symbol}' indisponível na modalidade Binária/Turbo (opcode ausente)."
         return False, None, str(exc)
+
+    if isinstance(res, tuple) and len(res) >= 2:
+        ok_buy, oid = res[0], res[1]
+        if ok_buy and _is_valid_order_id(oid):
+            return True, str(oid), ""
+        return False, None, str(oid or "Ordem binária recusada pela corretora.")
+    if _is_valid_order_id(res):
+        return True, str(res), ""
+    return False, None, f"Resposta inesperada em binary buy: {res}"
 
 
 def _try_buy_digital(
@@ -825,38 +872,59 @@ def _try_buy_digital(
     errors: list[str] = []
     # iqoptionapi==7.1.1 exige direction em minúsculo ("call" / "put")
     if hasattr(api, "buy_digital_spot_v2"):
-        try:
-            res = api.buy_digital_spot_v2(iq_symbol, amount, action, expiration_min)
-            if isinstance(res, tuple) and len(res) >= 2:
-                ok_buy, oid = res[0], res[1]
-                if ok_buy and _is_valid_order_id(oid):
-                    return True, str(oid), ""
-                errors.append(f"v2: {oid or 'recusada'}")
-            elif _is_valid_order_id(res):
-                return True, str(res), ""
+        completed, res, exc = _call_with_timeout(
+            lambda: api.buy_digital_spot_v2(iq_symbol, amount, action, expiration_min),
+            ORDER_ATTEMPT_TIMEOUT_SEC,
+        )
+        if not completed:
+            # Se buy_digital_spot_v2 travou no loop interno da iqoptionapi, pula direto para fallback Binária
+            return (
+                False,
+                None,
+                f"Tempo limite ({ORDER_ATTEMPT_TIMEOUT_SEC:.1f}s) em Digital — ativo '{iq_symbol}' indisponível em Digital.",
+            )
+        if exc is not None:
+            if isinstance(exc, KeyError):
+                errors.append(f"v2: ativo '{iq_symbol}' sem opcode digital")
             else:
-                errors.append(f"v2: resposta inválida ({res})")
-        except KeyError:
-            errors.append(f"v2: ativo '{iq_symbol}' sem opcode digital")
-        except Exception as exc:
-            errors.append(f"v2: {exc}")
+                errors.append(f"v2: {exc}")
+        elif isinstance(res, tuple) and len(res) >= 2:
+            ok_buy, oid = res[0], res[1]
+            if ok_buy and _is_valid_order_id(oid):
+                return True, str(oid), ""
+            errors.append(f"v2: {oid or 'recusada'}")
+        elif _is_valid_order_id(res):
+            return True, str(res), ""
+        else:
+            errors.append(f"v2: resposta inválida ({res})")
+        # Se a corretora já recusou explicitamente no v2, não trava novamente no spot legado
+        return False, None, "; ".join(errors) if errors else "Digital indisponível para este ativo."
 
     if hasattr(api, "buy_digital_spot"):
-        try:
-            res = api.buy_digital_spot(iq_symbol, amount, action, expiration_min)
-            if isinstance(res, tuple) and len(res) >= 2:
-                ok_buy, oid = res[0], res[1]
-                if ok_buy and _is_valid_order_id(oid):
-                    return True, str(oid), ""
-                errors.append(f"spot: {oid or 'recusada'}")
-            elif _is_valid_order_id(res):
-                return True, str(res), ""
+        completed, res, exc = _call_with_timeout(
+            lambda: api.buy_digital_spot(iq_symbol, amount, action, expiration_min),
+            ORDER_ATTEMPT_TIMEOUT_SEC,
+        )
+        if not completed:
+            return (
+                False,
+                None,
+                f"Tempo limite ({ORDER_ATTEMPT_TIMEOUT_SEC:.1f}s) em Digital spot — ativo '{iq_symbol}' indisponível.",
+            )
+        if exc is not None:
+            if isinstance(exc, KeyError):
+                errors.append(f"spot: ativo '{iq_symbol}' sem opcode digital")
             else:
-                errors.append(f"spot: resposta inválida ({res})")
-        except KeyError:
-            errors.append(f"spot: ativo '{iq_symbol}' sem opcode digital")
-        except Exception as exc:
-            errors.append(f"spot: {exc}")
+                errors.append(f"spot: {exc}")
+        elif isinstance(res, tuple) and len(res) >= 2:
+            ok_buy, oid = res[0], res[1]
+            if ok_buy and _is_valid_order_id(oid):
+                return True, str(oid), ""
+            errors.append(f"spot: {oid or 'recusada'}")
+        elif _is_valid_order_id(res):
+            return True, str(res), ""
+        else:
+            errors.append(f"spot: resposta inválida ({res})")
 
     return False, None, "; ".join(errors) if errors else "Digital indisponível para este ativo."
 
@@ -1093,26 +1161,36 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                         executed_market = market_type
                         order_error = ""
                         if auto_trade:
-                            with iq_action_lock:
-                                ok_buy, oid, used_mkt, buy_err = execute_iq_order(
-                                    api,
-                                    iq_symbol,
-                                    amount,
-                                    direction,
-                                    expiration_min,
-                                    market_type,
-                                    account_mode,
-                                )
-                                if ok_buy and oid is not None:
-                                    order_id = oid
-                                    order_executed = True
-                                    executed_market = used_mkt
-                                else:
-                                    order_error = buy_err or "Corretora recusou a abertura da ordem."
-                                    with state_lock:
-                                        state["last_error"] = (
-                                            f"Falha ao executar ordem em {asset_name}: {order_error}"
-                                        )
+                            lock_acquired = iq_action_lock.acquire(timeout=ORDER_LOCK_TIMEOUT_SEC)
+                            if lock_acquired:
+                                try:
+                                    ok_buy, oid, used_mkt, buy_err = execute_iq_order(
+                                        api,
+                                        iq_symbol,
+                                        amount,
+                                        direction,
+                                        expiration_min,
+                                        market_type,
+                                        account_mode,
+                                    )
+                                    if ok_buy and oid is not None:
+                                        order_id = oid
+                                        order_executed = True
+                                        executed_market = used_mkt
+                                    else:
+                                        order_error = buy_err or "Corretora recusou a abertura da ordem."
+                                        with state_lock:
+                                            state["last_error"] = (
+                                                f"Falha ao executar ordem em {asset_name}: {order_error}"
+                                            )
+                                finally:
+                                    iq_action_lock.release()
+                            else:
+                                order_error = "Fila de ordens ocupada na corretora (tempo limite de espera)."
+                                with state_lock:
+                                    state["last_error"] = (
+                                        f"Falha ao executar ordem em {asset_name}: {order_error}"
+                                    )
 
                         tg_sent = False
                         tg_error: Optional[str] = None
@@ -1860,24 +1938,32 @@ def api_trade_execute() -> tuple[Response, int] | Response:
     order_error = ""
 
     if auto_trade:
-        with iq_action_lock:
-            ok_buy, oid, used_mkt, buy_err = execute_iq_order(
-                api,
-                iq_symbol,
-                amount,
-                direction,
-                expiration_min,
-                market_type,
-                account_mode,
-            )
-            if ok_buy and oid is not None:
-                order_id = oid
-                order_executed = True
-                executed_market = used_mkt
-            else:
-                order_error = buy_err or "Corretora recusou a abertura da ordem."
-                with state_lock:
-                    state["last_error"] = f"Falha ao executar ordem em {asset_name}: {order_error}"
+        lock_acquired = iq_action_lock.acquire(timeout=ORDER_LOCK_TIMEOUT_SEC)
+        if lock_acquired:
+            try:
+                ok_buy, oid, used_mkt, buy_err = execute_iq_order(
+                    api,
+                    iq_symbol,
+                    amount,
+                    direction,
+                    expiration_min,
+                    market_type,
+                    account_mode,
+                )
+                if ok_buy and oid is not None:
+                    order_id = oid
+                    order_executed = True
+                    executed_market = used_mkt
+                else:
+                    order_error = buy_err or "Corretora recusou a abertura da ordem."
+                    with state_lock:
+                        state["last_error"] = f"Falha ao executar ordem em {asset_name}: {order_error}"
+            finally:
+                iq_action_lock.release()
+        else:
+            order_error = "Fila de ordens ocupada na corretora (tempo limite de espera)."
+            with state_lock:
+                state["last_error"] = f"Falha ao executar ordem em {asset_name}: {order_error}"
 
     tg_sent = False
     tg_error: Optional[str] = None

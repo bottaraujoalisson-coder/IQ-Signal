@@ -527,7 +527,7 @@ export const backendApi = {
     backendUrl: string,
     body: TradeExecuteRequest,
     sessionToken?: string | null,
-    timeoutMs: number = 15000,
+    timeoutMs: number = 25000,
   ): Promise<TradeExecuteResponse> {
     const payload = {
       ...body,
