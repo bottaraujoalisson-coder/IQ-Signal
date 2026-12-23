@@ -10,7 +10,7 @@ Características principais:
 - Estado global em memória protegido por `threading.Lock()` (`state_lock`):
   rotas GET (`/api/status`, `/api/candles`, `/api/signals`, `/api/assets`,
   `/api/account/balance`) respondem instantaneamente sem bloquear na IQ Option.
-- Multi-ativo real (até 10 ativos simultâneos):
+- Multi-ativo real (até 20 ativos simultâneos):
   INITIAL_CANDLES = 350, STATUS_CANDLES = 310, pausa de 0.15s entre streams,
   atualização a cada 2s via `get_realtime_candles` e isolamento em `asset_errors`.
 - Compatível com `iqoptionapi==7.1.1`:
@@ -55,7 +55,7 @@ except ImportError:
 # Constantes de Arquitetura
 # ---------------------------------------------------------------------------
 SERVICE_NAME = "IQ Signal Monitor Backend"
-MAX_ASSETS = 10
+MAX_ASSETS = 20
 INITIAL_CANDLES = 350
 STATUS_CANDLES = 310
 MAX_SIGNALS = 100
@@ -63,7 +63,7 @@ STREAM_INIT_DELAY_SEC = 0.15
 MONITOR_INTERVAL_SEC = 2.0
 BALANCE_SYNC_INTERVAL_SEC = 10.0
 ORDER_ATTEMPT_TIMEOUT_SEC = 10.0
-ORDER_LOCK_TIMEOUT_SEC = 15.0
+ORDER_LOCK_TIMEOUT_SEC = 20.0
 OPEN_CACHE_TTL_SEC = 300.0
 GZIP_MIN_BYTES = 1024
 
@@ -611,10 +611,25 @@ def _check_risk_limit_locked() -> Optional[str]:
     return None
 
 
-def _extract_socket_option_closed(api: Any, oid_param: Any, amount: float) -> Optional[tuple[str, float, Optional[float]]]:
+def _normalize_iq_money(raw_val: float, reference_stake: float) -> float:
+    """
+    A IQ Option envia alguns campos de `option-closed` em micro-unidades (`valor * 1_000_000`,
+    ex.: `$200` chega como `200000000`). Normaliza automaticamente para dólares reais.
+    """
+    val = float(raw_val)
+    ref = max(1.0, abs(float(reference_stake or 0.0)))
+    if abs(val) >= ref * 1000.0 and abs(val / 1_000_000.0) <= ref * 25.0:
+        return val / 1_000_000.0
+    return val
+
+
+def _extract_socket_option_closed(
+    api: Any, oid_param: Any, amount: float, entry_price: float = 0.0
+) -> Optional[tuple[str, float, Optional[float]]]:
     """
     Lê resultado exato direto de `api.api.socket_option_closed[oid]` (quando disponível)
     sem travar em loops infinitos da `iqoptionapi==7.1.1`.
+    Trata corretamente micro-unidades (`amount = sum * 1_000_000`) da IQ Option.
     Retorna `(outcome, net_pnl, exit_price)` ou `None`.
     """
     inner = getattr(api, "api", None)
@@ -631,10 +646,36 @@ def _extract_socket_option_closed(api: Any, oid_param: Any, amount: float) -> Op
     if win_str not in ("win", "loose", "loss", "equal", "tie"):
         return None
 
-    stake = _safe_float(msg.get("amount"), amount)
-    win_amount = _safe_float(msg.get("win_amount"), -1.0)
+    fallback_stake = max(1.0, round(abs(_safe_float(amount, 2.0)), 2))
+    # Na IQ Option, `sum` vem em dólares (ex.: 200.0) enquanto `amount` vem em micro-unidades (200000000)
+    raw_sum = msg.get("sum")
+    if raw_sum is not None and _safe_float(raw_sum, 0.0) > 0:
+        stake = _normalize_iq_money(_safe_float(raw_sum, fallback_stake), fallback_stake)
+    elif msg.get("amount") is not None and _safe_float(msg.get("amount"), 0.0) > 0:
+        stake = _normalize_iq_money(_safe_float(msg.get("amount"), fallback_stake), fallback_stake)
+    else:
+        stake = fallback_stake
+    stake = round(abs(stake), 2)
+
+    raw_win = msg.get("win_amount")
+    if raw_win is None:
+        raw_win = msg.get("profit_amount")
+    win_amount = (
+        _normalize_iq_money(_safe_float(raw_win, -1.0), stake)
+        if raw_win is not None
+        else -1.0
+    )
+    profit_income = _safe_float(msg.get("profit_income"), 0.0)
+
     if win_str == "win":
-        net_pnl = round(win_amount - stake, 2) if win_amount >= 0 else round(abs(stake) * 0.85, 2)
+        if win_amount > stake:
+            net_pnl = round(win_amount - stake, 2)
+        elif profit_income > 100.0:
+            net_pnl = round(stake * (profit_income - 100.0) / 100.0, 2)
+        elif win_amount > 0:
+            net_pnl = round(win_amount, 2)
+        else:
+            net_pnl = round(stake * 0.85, 2)
         out = "WIN"
     elif win_str in ("loose", "loss"):
         net_pnl = -round(abs(stake), 2)
@@ -649,6 +690,8 @@ def _extract_socket_option_closed(api: Any, oid_param: Any, amount: float) -> Op
         else msg.get("close_value")
     )
     close_q = _safe_float(raw_close_q, 0.0)
+    if close_q > 0 and entry_price > 0 and close_q > entry_price * 1000.0:
+        close_q = close_q / 1_000_000.0
     return out, net_pnl, (close_q if close_q > 0 else None)
 
 
@@ -699,7 +742,7 @@ def _resolve_signal_outcome_daemon(
                         if ok_d and err_d is None and isinstance(res_d, tuple) and len(res_d) >= 2:
                             checked, gain = res_d[0], res_d[1]
                             if checked and gain is not None:
-                                profit = round(float(gain), 2)
+                                profit = round(_normalize_iq_money(float(gain), amount), 2)
                                 pnl = profit
                                 outcome = "WIN" if profit > 0 else "LOSS" if profit < 0 else "TIE"
                                 break
@@ -715,7 +758,7 @@ def _resolve_signal_outcome_daemon(
                         with state_lock:
                             if not state["connected"] or state["session_id"] != expected_session_id:
                                 return
-                        extracted = _extract_socket_option_closed(api, oid_param, amount)
+                        extracted = _extract_socket_option_closed(api, oid_param, amount, entry_price)
                         if extracted is not None:
                             outcome, pnl, exit_price = extracted
                             break
@@ -730,12 +773,12 @@ def _resolve_signal_outcome_daemon(
                     if ok_v4 and err_v4 is None and isinstance(res_v4, tuple) and len(res_v4) >= 2:
                         status_str, gain = res_v4[0], res_v4[1]
                         st_lower = str(status_str or "").strip().lower()
+                        norm_gain = _normalize_iq_money(_safe_float(gain, 0.0), amount)
                         if st_lower == "win":
-                            pnl = round(abs(_safe_float(gain, 0.0)), 2)
+                            pnl = round(abs(norm_gain), 2)
                             outcome = "WIN"
                         elif st_lower in ("loose", "loss"):
-                            g_val = _safe_float(gain, 0.0)
-                            pnl = round(-abs(g_val) if g_val != 0 else -abs(amount), 2)
+                            pnl = round(-abs(norm_gain) if norm_gain != 0 else -abs(amount), 2)
                             outcome = "LOSS"
                         elif st_lower in ("equal", "tie"):
                             pnl = 0.0
@@ -746,7 +789,7 @@ def _resolve_signal_outcome_daemon(
                         lambda: api.check_win_v3(oid_param), 6.0
                     )
                     if ok_v3 and err_v3 is None and raw_v3 is not None:
-                        profit = round(float(raw_v3), 2)
+                        profit = round(_normalize_iq_money(float(raw_v3), amount), 2)
                         pnl = profit
                         outcome = "WIN" if profit > 0 else "LOSS" if profit < 0 else "TIE"
 
@@ -1512,7 +1555,7 @@ def _stop_current_monitor_thread(join_timeout: float = 3.0) -> None:
 
 def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
     """
-    Thread daemon de monitoramento multi-ativo (até 10 ativos):
+    Thread daemon de monitoramento multi-ativo (até 20 ativos):
     1. Busca `INITIAL_CANDLES = 350` velas históricas por ativo válido.
     2. Abre `start_candles_stream(asset, tf, 30)` com pausa de `0.15s` entre ativos.
     3. Isola falhas/mercados fechados em `asset_errors[ativo]` sem afetar os demais.

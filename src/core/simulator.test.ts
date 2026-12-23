@@ -245,6 +245,16 @@ test('SimulationEngine supports up to 10 simultaneous monitors including QuadCod
     'EURGBP',
     'AUDUSD',
     'BTCUSD',
+    'ETHUSD',
+    'EURJPY-OTC',
+    'EURJPY',
+    'GBPJPY-OTC',
+    'GBPJPY',
+    'AUDCAD-OTC',
+    'NZDUSD-OTC',
+    'USDCHF-OTC',
+    'USDCAD',
+    'XAUUSD',
     'EXTRA-SHOULD-BE-CAPPED',
   ];
 

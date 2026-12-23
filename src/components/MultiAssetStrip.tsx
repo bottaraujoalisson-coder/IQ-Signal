@@ -5,7 +5,12 @@ import {
   formatTimeframeShort,
   getCandleDirection,
 } from '../core/strategy';
-import type { MonitorSlotConfig, MonitorSlotStatus, QuadCodeScriptDefinition } from '../types';
+import {
+  MAX_MONITOR_SLOTS,
+  type MonitorSlotConfig,
+  type MonitorSlotStatus,
+  type QuadCodeScriptDefinition,
+} from '../types';
 
 interface MultiAssetStripProps {
   slots: MonitorSlotConfig[];
@@ -39,7 +44,7 @@ export function MultiAssetStrip({
             Grade Multi-Ativos
           </h2>
           <span className="text-xs font-mono tabular-nums text-slate-400">
-            {enabledCount} ativo{enabledCount === 1 ? '' : 's'} habilitado{enabledCount === 1 ? '' : 's'} · {slots.length}/10 slots
+            {enabledCount} ativo{enabledCount === 1 ? '' : 's'} habilitado{enabledCount === 1 ? '' : 's'} · {slots.length}/{MAX_MONITOR_SLOTS} slots
           </span>
         </div>
         <span className="text-[11px] text-slate-500">
@@ -55,7 +60,7 @@ export function MultiAssetStrip({
           <p className="text-sm font-medium text-slate-300">Nenhum ativo na grade</p>
           <p className="text-xs text-slate-500 mt-1">
             Adicione no painel <strong className="text-slate-400">Monitor</strong> à esquerda os
-            ativos que você deseja acompanhar (até 10 ativos simultâneos).
+            ativos que você deseja acompanhar (até {MAX_MONITOR_SLOTS} ativos simultâneos).
           </p>
         </div>
       ) : (

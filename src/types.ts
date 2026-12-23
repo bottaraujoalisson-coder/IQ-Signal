@@ -22,7 +22,7 @@ export type SignalDirection = 'CALL' | 'PUT';
 
 export type CandleDirection = 'BULL' | 'BEAR' | 'DOJI';
 
-export const MAX_MONITOR_SLOTS = 10;
+export const MAX_MONITOR_SLOTS = 20;
 
 export interface Candle {
   open: number;

@@ -147,7 +147,7 @@ class ServerContractTestCase(unittest.TestCase):
             data = res.get_json()
             self.assertEqual(
                 data,
-                {"ok": True, "service": "IQ Signal Monitor Backend", "max_assets": 10},
+                {"ok": True, "service": "IQ Signal Monitor Backend", "max_assets": 20},
             )
 
     def test_connect_forces_practice_and_supports_2fa_and_account_mode_switch(self) -> None:
@@ -700,23 +700,51 @@ class ServerContractTestCase(unittest.TestCase):
             self.assertEqual(len(slow_api.digital_calls), 0)
             self.assertIn("duplicidade", err_to)
 
-            # 5. Exact broker outcome extraction from socket_option_closed (matches IQ Option notification)
+            # 5. Exact broker outcome extraction from socket_option_closed (handles IQ Option 10^6 micro-units!)
             mock_closed_api = types.SimpleNamespace(
                 api=types.SimpleNamespace(
                     socket_option_closed={
                         777: {
                             "msg": {
                                 "win": "win",
-                                "amount": 100.0,
+                                "sum": 100.0,
+                                "amount": 100000000,
                                 "win_amount": 164.0,
                                 "close_quote": 172.6812,
                             }
-                        }
+                        },
+                        778: {
+                            "msg": {
+                                "win": "loose",
+                                "sum": 200.0,
+                                "amount": 200000000,
+                                "win_amount": 0.0,
+                                "close_quote": 206180000,
+                            }
+                        },
+                        779: {
+                            "msg": {
+                                "win": "win",
+                                "amount": 200000000,
+                                "win_amount": 370000000,
+                                "close_quote": 206.250,
+                            }
+                        },
                     }
                 )
             )
-            ext = server._extract_socket_option_closed(mock_closed_api, 777, 100.0)
-            self.assertEqual(ext, ("WIN", 64.0, 172.6812))
+            self.assertEqual(
+                server._extract_socket_option_closed(mock_closed_api, 777, 100.0, 172.65),
+                ("WIN", 64.0, 172.6812),
+            )
+            self.assertEqual(
+                server._extract_socket_option_closed(mock_closed_api, 778, 200.0, 206.172),
+                ("LOSS", -200.0, 206.18),
+            )
+            self.assertEqual(
+                server._extract_socket_option_closed(mock_closed_api, 779, 200.0, 206.172),
+                ("WIN", 170.0, 206.25),
+            )
 
             # 6. Never crosses Non-OTC -> OTC even if only OTC is open
             class OnlyOtcOpenApi:

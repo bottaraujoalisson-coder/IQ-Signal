@@ -59,27 +59,27 @@ test('selectTop10VolatileBestRated picks strictly OPEN top 10 ordered by volatil
   const satCatalog = buildSimulatedAssetCatalog(isSimulatedMarketOpen, saturdayMs);
   const satTop10 = selectTop10VolatileBestRated(satCatalog);
 
-  assert.equal(satTop10.length, 10);
+  assert.equal(satTop10.length, 20);
   for (let i = 0; i < satTop10.length; i++) {
-    assert.equal(satTop10[i].is_open, true, `Top 10 asset ${satTop10[i].symbol} must be OPEN`);
-    assert.notEqual(satTop10[i].category, 'stocks', 'Closed stocks must NOT appear in Saturday Top 10');
-    assert.notEqual(satTop10[i].category, 'forex', 'Closed Forex must NOT appear in Saturday Top 10');
+    assert.equal(satTop10[i].is_open, true, `Top 20 asset ${satTop10[i].symbol} must be OPEN`);
+    assert.notEqual(satTop10[i].category, 'stocks', 'Closed stocks must NOT appear in Saturday Top 20');
+    assert.notEqual(satTop10[i].category, 'forex', 'Closed Forex must NOT appear in Saturday Top 20');
     if (i > 0) {
-      assert.ok(satTop10[i - 1].score >= satTop10[i].score, 'Top 10 must be sorted descending by score');
+      assert.ok(satTop10[i - 1].score >= satTop10[i].score, 'Top 20 must be sorted descending by score');
     }
   }
 
-  // Tuesday 15:00 UTC (NYSE open): high-volatility stocks like NVDA / TSLA MUST enter the Top 10!
+  // Tuesday 15:00 UTC (NYSE open): high-volatility stocks like NVDA / TSLA MUST enter the Top 20!
   const tuesdayNyseOpenMs = Date.UTC(2026, 11, 22, 15, 0, 0);
   const tueCatalog = buildSimulatedAssetCatalog(isSimulatedMarketOpen, tuesdayNyseOpenMs);
   const tueTop10 = selectTop10VolatileBestRated(tueCatalog);
   const tueSymbols = new Set(tueTop10.map((a) => a.symbol));
 
-  assert.equal(tueTop10.length, 10);
+  assert.equal(tueTop10.length, 20);
   assert.ok(tueTop10.every((a) => a.is_open));
   assert.ok(
     tueSymbols.has('NVDA') || tueSymbols.has('TSLA'),
-    'High-volatility open US stocks should enter Top 10 during NYSE trading hours',
+    'High-volatility open US stocks should enter Top 20 during NYSE trading hours',
   );
 });
 
@@ -122,7 +122,7 @@ test('backendApi calls Flask server.py /health, /api/monitor/focus, /api/assets,
 
     let payload: unknown = { ok: true };
     if (url.endsWith('/health')) {
-      payload = { ok: true, service: 'IQ Signal Monitor Backend', max_assets: 10 };
+      payload = { ok: true, service: 'IQ Signal Monitor Backend', max_assets: 20 };
     } else if (url.endsWith('/api/monitor/focus')) {
       payload = { ok: true, asset: 'GBPUSD-OTC' };
     } else if (url.endsWith('/api/assets')) {
@@ -142,7 +142,7 @@ test('backendApi calls Flask server.py /health, /api/monitor/focus, /api/assets,
     const health = await backendApi.getHealth(base);
     assert.equal(health.ok, true);
     assert.equal(health.service, 'IQ Signal Monitor Backend');
-    assert.equal(health.max_assets, 10);
+    assert.equal(health.max_assets, 20);
 
     const focus = await backendApi.focusMonitor(base, 'gbpusd-otc');
     assert.deepEqual(focus, { ok: true, asset: 'GBPUSD-OTC' });

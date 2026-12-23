@@ -474,7 +474,7 @@ export function MonitorPanel({
             <div className="flex items-center gap-1.5 min-w-0">
               <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
               <span className="text-xs font-semibold text-amber-200 truncate">
-                Top 10 Volatilidade + Avaliação
+                Top {MAX_MONITOR_SLOTS} Volatilidade + Avaliação
               </span>
             </div>
             <button
@@ -489,7 +489,7 @@ export function MonitorPanel({
               ) : (
                 <Flame className="w-3 h-3" aria-hidden="true" />
               )}
-              Carregar Top 10
+              Carregar Top {MAX_MONITOR_SLOTS}
             </button>
           </div>
 
@@ -502,7 +502,7 @@ export function MonitorPanel({
               className="w-3.5 h-3.5 rounded accent-amber-500 cursor-pointer"
             />
             <span>
-              Selecionar automaticamente os 10 ativos abertos mais voláteis e bem avaliados ao conectar
+              Selecionar automaticamente os {MAX_MONITOR_SLOTS} ativos abertos mais voláteis e bem avaliados ao conectar
             </span>
           </label>
         </div>
@@ -759,7 +759,7 @@ export function MonitorPanel({
           >
             <p className="text-xs font-medium text-slate-300">Nenhum ativo configurado</p>
             <p className="text-[11px] text-slate-500 mt-1">
-              Clique em <strong>Carregar Top 10</strong> ou escolha qualquer ação no catálogo acima.
+              Clique em <strong>Carregar Top {MAX_MONITOR_SLOTS}</strong> ou escolha qualquer ação no catálogo acima.
             </p>
           </div>
         ) : (

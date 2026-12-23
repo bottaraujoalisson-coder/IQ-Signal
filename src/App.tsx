@@ -269,7 +269,7 @@ export default function App() {
       level: 'info',
       source: 'SISTEMA',
       message:
-        'IQ Signal Monitor iniciado em Conexão Real (IQ Option) · Conta PRACTICE · Top 10 ativos abertos com maior volatilidade e melhor avaliação carregados automaticamente (troque qualquer ativo pelo catálogo completo).',
+        `IQ Signal Monitor iniciado em Conexão Real (IQ Option) · Conta PRACTICE · Top ${MAX_MONITOR_SLOTS} ativos abertos com maior volatilidade e melhor avaliação carregados automaticamente (troque qualquer ativo pelo catálogo completo).`,
     },
   ]);
 
@@ -581,7 +581,7 @@ export default function App() {
         appendLog(
           'warning',
           'MONITOR',
-          'Nenhum ativo aberto disponível no momento para preencher o Top 10 automático.',
+          `Nenhum ativo aberto disponível no momento para preencher o Top ${MAX_MONITOR_SLOTS} automático.`,
         );
         return;
       }
