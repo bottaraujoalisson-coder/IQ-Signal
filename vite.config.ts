@@ -25,6 +25,10 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const serverPySrc = path.resolve(__dirname, 'server.py');
+          if (fs.existsSync(distDir) && fs.existsSync(serverPySrc)) {
+            fs.copyFileSync(serverPySrc, path.join(distDir, 'server.py'));
+          }
         },
       },
     ],

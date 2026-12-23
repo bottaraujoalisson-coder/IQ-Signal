@@ -32,7 +32,16 @@ from typing import Any, Optional
 
 import requests
 from flask import Flask, Response, jsonify, request
-from flask_cors import CORS
+
+try:
+    from flask_cors import CORS  # type: ignore
+except ImportError:
+    CORS = None  # type: ignore
+
+try:
+    from werkzeug.exceptions import HTTPException  # type: ignore
+except ImportError:
+    HTTPException = None  # type: ignore
 
 try:
     from iqoptionapi.stable_api import IQ_Option  # type: ignore
@@ -78,14 +87,66 @@ DEFAULT_FALLBACK_ASSETS = [
 ]
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "*"}})
+if CORS is not None:
+    CORS(
+        app,
+        resources={r"/*": {"origins": "*"}},
+        allow_headers=["Content-Type", "Authorization", "Accept", "X-Requested-With"],
+        methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    )
+
+
+@app.before_request
+def handle_cors_preflight() -> Optional[Response]:
+    """Responde preflight OPTIONS instantaneamente com 204 e headers CORS completos."""
+    if request.method == "OPTIONS":
+        return Response("", status=204)
+    return None
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_exception(exc: Exception) -> tuple[Response, int]:
+    """Garante respostas sempre em JSON estruturado (nunca HTML 500 do Flask)."""
+    if HTTPException is not None and isinstance(exc, HTTPException):
+        code = int(exc.code or 500)
+        desc = str(exc.description or exc.name or f"Erro HTTP {code}")
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "order_executed": False,
+                    "error": desc,
+                    "message": desc,
+                }
+            ),
+            code,
+        )
+    err_text = f"{type(exc).__name__}: {exc}"
+    return (
+        jsonify(
+            {
+                "ok": False,
+                "order_executed": False,
+                "error": err_text,
+                "message": f"Erro interno no servidor: {err_text}",
+            }
+        ),
+        500,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Compressão HTTP Gzip Nativa (>= 1024 bytes)
+# Headers CORS Garantidos + Compressão HTTP Gzip Nativa (>= 1024 bytes)
 # ---------------------------------------------------------------------------
 @app.after_request
 def compress_json_response(response: Response) -> Response:
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, Authorization, Accept, X-Requested-With"
+    )
+    response.headers["Access-Control-Max-Age"] = "86400"
+
     if (
         response.direct_passthrough
         or response.status_code < 200
@@ -277,7 +338,7 @@ def read_actives_opcodes() -> list[str]:
 
 
 def resolve_opcode_symbol(asset: str) -> tuple[str, bool]:
-    clean = asset.strip().upper()
+    clean = str(asset or "").strip().upper()
     if not clean:
         return "", False
     if iq_constants is None:
@@ -291,6 +352,14 @@ def resolve_opcode_symbol(asset: str) -> tuple[str, bool]:
         if str(key).strip().upper() == clean:
             return str(key), True
     return clean, False
+
+
+def resolve_iq_asset_symbol(api: Any, asset: str) -> str:
+    """Resolve o símbolo exato na tabela de opcodes da IQ Option preservando o case."""
+    resolved, known = resolve_opcode_symbol(asset)
+    if known and resolved:
+        return resolved
+    return str(asset or "").strip().upper()
 
 
 def compute_ema_series(values: list[float], period: int) -> list[Optional[float]]:
@@ -553,6 +622,7 @@ def _resolve_signal_outcome_daemon(
 
         if order_id and api is not None:
             profit: Optional[float] = None
+            oid_param: Any = int(str(order_id)) if str(order_id).isdigit() else order_id
             if market_type == "digital":
                 deadline = time.time() + (expiration_min * 60) + 35
                 while time.time() < deadline:
@@ -560,43 +630,55 @@ def _resolve_signal_outcome_daemon(
                         if not state["connected"] or state["session_id"] != expected_session_id:
                             return
                     try:
-                        checked, gain = api.check_win_digital_v2(int(order_id))
-                        if checked:
-                            profit = float(gain)
-                            break
+                        if hasattr(api, "check_win_digital_v2"):
+                            checked, gain = api.check_win_digital_v2(oid_param)
+                            if checked and gain is not None:
+                                profit = float(gain)
+                                break
                     except Exception:
                         pass
                     time.sleep(2.0)
             else:
                 try:
-                    status_str, gain = api.check_win_v4(int(order_id))
-                    if status_str == "win":
-                        profit = abs(float(gain))
-                    elif status_str == "loose":
-                        profit = -abs(float(gain)) if float(gain) != 0 else -abs(amount)
-                    else:
-                        profit = 0.0
+                    if hasattr(api, "check_win_v4"):
+                        status_str, gain = api.check_win_v4(oid_param)
+                        st_lower = str(status_str or "").strip().lower()
+                        if st_lower == "win":
+                            profit = abs(_safe_float(gain, 0.0))
+                        elif st_lower in ("loose", "loss"):
+                            g_val = _safe_float(gain, 0.0)
+                            profit = -abs(g_val) if g_val != 0 else -abs(amount)
+                        elif st_lower in ("equal", "tie"):
+                            profit = 0.0
                 except Exception:
+                    profit = None
+
+                if profit is None and hasattr(api, "check_win_v3"):
                     try:
-                        profit = float(api.check_win_v3(int(order_id)))
+                        raw_v3 = api.check_win_v3(oid_param)
+                        if raw_v3 is not None:
+                            profit = float(raw_v3)
                     except Exception:
                         profit = None
 
             if profit is not None:
                 pnl = round(profit, 2)
                 outcome = "WIN" if profit > 0 else "LOSS" if profit < 0 else "TIE"
-        else:
-            wait_until = entry_candle_to + max(60, expiration_min * 60) + 2
-            wait_sec = max(5.0, wait_until - time.time())
-            time.sleep(wait_sec)
+
+        # Se for Somente Sinal OU se check_win da corretora falhar/expirar, avalia pelo fechamento da vela
+        if pnl is None:
+            target_to = entry_candle_to + max(60, expiration_min * 60)
+            wait_sec = max(0.0, (target_to + 2) - time.time())
+            if wait_sec > 0:
+                time.sleep(wait_sec)
             with state_lock:
                 if state["session_id"] != expected_session_id:
                     return
                 buf = list(state["candles_buffer"].get(asset) or [])
             closed_bar = None
-            target_to = entry_candle_to + max(60, expiration_min * 60)
+            now_check = time.time()
             for bar in buf:
-                if bar["to"] >= target_to and time.time() >= bar["to"]:
+                if int(bar.get("to") or 0) >= target_to and now_check >= int(bar.get("to") or 0):
                     closed_bar = bar
                     break
             if closed_bar is not None:
@@ -662,14 +744,20 @@ def _resolve_signal_outcome_daemon(
             ]
             if exit_price is not None:
                 msg_lines.append(f"• Saída: <code>{exit_price:.5f}</code>")
-            if pnl is not None:
+            if pnl is not None and order_id:
                 sign = "+" if pnl >= 0 else "-"
                 msg_lines.append(f"• Ordem #{html.escape(str(order_id))}: <b>{sign}${abs(pnl):.2f}</b>")
             pnl_sign = "+" if pnl_now >= 0 else "-"
             msg_lines.append(
                 f"• Placar: <b>{wins_now}W / {losses_now}L</b> | P&amp;L: <code>{pnl_sign}${abs(pnl_now):.2f}</code>"
             )
-            send_telegram_html(tg_token, tg_chat, "\n".join(msg_lines))
+            res_tg_ok, _ = send_telegram_html(tg_token, tg_chat, "\n".join(msg_lines))
+            if res_tg_ok:
+                with state_lock:
+                    for sig in state["signals"]:
+                        if sig.get("id") == signal_id:
+                            sig["result_telegram_sent"] = True
+                            break
 
             if stop_alert:
                 send_telegram_html(
@@ -682,17 +770,39 @@ def _resolve_signal_outcome_daemon(
 
 
 def _is_valid_order_id(oid: Any) -> bool:
-    if oid is None or isinstance(oid, bool):
+    if oid is None or isinstance(oid, (bool, dict, list, tuple, set)):
         return False
+    if isinstance(oid, (int, float)):
+        return oid > 0 and oid == oid
     s = str(oid).strip()
-    if not s or s.lower() in ("none", "false", "null", "0"):
+    if not s or " " in s or len(s) > 64:
+        return False
+    if s.lower() in ("none", "false", "true", "null", "0", "error", "failed", "nan"):
         return False
     return True
+
+
+def _ensure_iq_session_ready(api: Any, account_mode: str) -> tuple[bool, str]:
+    """Garante que o WebSocket da IQ Option está ativo e sincronizado na conta correta."""
+    try:
+        if hasattr(api, "check_connect") and not api.check_connect():
+            res = api.connect()
+            check = res[0] if isinstance(res, tuple) and len(res) >= 1 else bool(res)
+            if not check:
+                reason = res[1] if isinstance(res, tuple) and len(res) >= 2 else "Sessão desconectada."
+                return False, f"Falha ao reconectar na IQ Option: {reason}"
+            if hasattr(api, "change_balance"):
+                api.change_balance(account_mode)
+        return True, ""
+    except Exception as exc:
+        return False, f"Erro ao verificar conexão com IQ Option: {exc}"
 
 
 def _try_buy_binary(
     api: Any, iq_symbol: str, amount: float, action: str, expiration_min: int
 ) -> tuple[bool, Optional[str], str]:
+    if not hasattr(api, "buy"):
+        return False, None, "Método binary buy indisponível na biblioteca."
     try:
         res = api.buy(amount, iq_symbol, action, expiration_min)
         if isinstance(res, tuple) and len(res) >= 2:
@@ -703,6 +813,8 @@ def _try_buy_binary(
         if _is_valid_order_id(res):
             return True, str(res), ""
         return False, None, f"Resposta inesperada em binary buy: {res}"
+    except KeyError:
+        return False, None, f"Ativo '{iq_symbol}' indisponível na modalidade Binária/Turbo (opcode ausente)."
     except Exception as exc:
         return False, None, str(exc)
 
@@ -719,9 +831,13 @@ def _try_buy_digital(
                 ok_buy, oid = res[0], res[1]
                 if ok_buy and _is_valid_order_id(oid):
                     return True, str(oid), ""
-                errors.append(f"v2: {oid}")
+                errors.append(f"v2: {oid or 'recusada'}")
             elif _is_valid_order_id(res):
                 return True, str(res), ""
+            else:
+                errors.append(f"v2: resposta inválida ({res})")
+        except KeyError:
+            errors.append(f"v2: ativo '{iq_symbol}' sem opcode digital")
         except Exception as exc:
             errors.append(f"v2: {exc}")
 
@@ -732,9 +848,13 @@ def _try_buy_digital(
                 ok_buy, oid = res[0], res[1]
                 if ok_buy and _is_valid_order_id(oid):
                     return True, str(oid), ""
-                errors.append(f"spot: {oid}")
+                errors.append(f"spot: {oid or 'recusada'}")
             elif _is_valid_order_id(res):
                 return True, str(res), ""
+            else:
+                errors.append(f"spot: resposta inválida ({res})")
+        except KeyError:
+            errors.append(f"spot: ativo '{iq_symbol}' sem opcode digital")
         except Exception as exc:
             errors.append(f"spot: {exc}")
 
@@ -748,20 +868,25 @@ def execute_iq_order(
     direction: str,
     expiration_min: int,
     market_type: str = "binary",
+    account_mode: str = "PRACTICE",
 ) -> tuple[bool, Optional[str], str, str]:
     """
-    Executa ordem na IQ Option com direção estritamente em minúsculo ("call" / "put")
-    e fallback automático entre modalidades binary/turbo e digital.
+    Executa ordem na IQ Option com direção estritamente em minúsculo ("call" / "put"),
+    verificação de sessão/reconexão e fallback automático entre modalidades binary/turbo e digital.
     Retorna (ok, order_id, executed_market_type, error_message).
     """
     action = str(direction or "").strip().lower()
     if action not in ("call", "put"):
         return False, None, market_type, f"Direção inválida: {direction}"
 
+    ready, conn_err = _ensure_iq_session_ready(api, account_mode)
+    if not ready:
+        return False, None, market_type, conn_err
+
     preferred = "digital" if str(market_type or "").strip().lower() == "digital" else "binary"
     fallback = "binary" if preferred == "digital" else "digital"
-    safe_amount = max(1.0, round(float(amount), 2))
-    safe_exp = max(1, int(expiration_min))
+    safe_amount = max(1.0, round(_safe_float(amount, 2.0), 2))
+    safe_exp = max(1, _safe_int(expiration_min, 1))
 
     first_fn = _try_buy_digital if preferred == "digital" else _try_buy_binary
     second_fn = _try_buy_binary if preferred == "digital" else _try_buy_digital
@@ -774,7 +899,7 @@ def execute_iq_order(
     if ok2 and oid2 is not None:
         return True, oid2, fallback, ""
 
-    return False, None, preferred, f"{preferred}: {err1} | fallback {fallback}: {err2}"
+    return False, None, preferred, f"{preferred.upper()}: {err1} | fallback {fallback.upper()}: {err2}"
 
 
 def _stop_current_monitor_thread(join_timeout: float = 3.0) -> None:
@@ -966,6 +1091,7 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                         order_id: Optional[str] = None
                         order_executed = False
                         executed_market = market_type
+                        order_error = ""
                         if auto_trade:
                             with iq_action_lock:
                                 ok_buy, oid, used_mkt, buy_err = execute_iq_order(
@@ -975,24 +1101,31 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                                     direction,
                                     expiration_min,
                                     market_type,
+                                    account_mode,
                                 )
                                 if ok_buy and oid is not None:
                                     order_id = oid
                                     order_executed = True
                                     executed_market = used_mkt
-                                elif buy_err:
+                                else:
+                                    order_error = buy_err or "Corretora recusou a abertura da ordem."
                                     with state_lock:
                                         state["last_error"] = (
-                                            f"Falha ao executar ordem em {asset_name}: {buy_err}"
+                                            f"Falha ao executar ordem em {asset_name}: {order_error}"
                                         )
 
                         tg_sent = False
+                        tg_error: Optional[str] = None
                         if tg_token and tg_chat:
                             emoji = "🟢" if direction == "CALL" else "🔴"
                             order_line = (
                                 f"Ordem #{html.escape(str(order_id))} ({executed_market.upper()} ${amount:.2f})"
                                 if order_executed and order_id
-                                else "Somente Sinal"
+                                else (
+                                    f"⚠️ Ordem falhou: {html.escape(order_error)}"
+                                    if auto_trade and order_error
+                                    else "Somente Sinal"
+                                )
                             )
                             html_msg = (
                                 f"<b>{emoji} SINAL {direction} — {html.escape(asset_name)}</b>\n"
@@ -1001,7 +1134,11 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                                 f"• Estratégia: {html.escape(strat_label)}\n"
                                 f"• Conta: <b>{html.escape(account_mode)}</b> | {order_line}"
                             )
-                            tg_sent, _ = send_telegram_html(tg_token, tg_chat, html_msg)
+                            tg_sent, tg_err_desc = send_telegram_html(tg_token, tg_chat, html_msg)
+                            if not tg_sent:
+                                tg_error = tg_err_desc
+                        else:
+                            tg_error = "Bot Token ou Chat ID do Telegram não configurado."
 
                         sig_id = str(uuid.uuid4())
                         sig_entry = {
@@ -1012,8 +1149,11 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                             "direction": direction,
                             "price": float(last_closed["close"]),
                             "telegram_sent": tg_sent,
+                            "telegram_error": tg_error,
                             "order_id": order_id,
                             "order_executed": order_executed,
+                            "order_error": order_error or None,
+                            "amount": amount if order_executed else None,
                             "result": "PENDING",
                             "source": strat_label,
                             "account_mode": account_mode,
@@ -1646,6 +1786,10 @@ def api_trade_execute() -> tuple[Response, int] | Response:
     dedupe_key = (asset_name, timeframe, entry_candle_to, direction)
 
     with state_lock:
+        if tg_token:
+            state["telegram_token"] = tg_token
+        if tg_chat:
+            state["telegram_chat_id"] = tg_chat
         if "stop_win" in body and body.get("stop_win") is not None:
             state["stop_win"] = max(0.0, round(_safe_float(body.get("stop_win"), state["stop_win"]), 2))
         if "stop_loss" in body and body.get("stop_loss") is not None:
@@ -1668,9 +1812,11 @@ def api_trade_execute() -> tuple[Response, int] | Response:
                     "duplicate": True,
                     "order_executed": bool(existing.get("order_executed")) if existing else False,
                     "order_id": existing.get("order_id") if existing else None,
+                    "order_error": existing.get("order_error") if existing else None,
                     "market_type": existing.get("market_type") if existing else market_type,
                     "account_mode": account_mode,
                     "telegram_sent": bool(existing.get("telegram_sent")) if existing else False,
+                    "telegram_error": existing.get("telegram_error") if existing else None,
                     "signal": existing,
                     "message": "Sinal já processado para esta vela fechada.",
                 }
@@ -1682,12 +1828,21 @@ def api_trade_execute() -> tuple[Response, int] | Response:
             state["stop_reason"] = risk_hit
             state["last_error"] = risk_hit
             stop_event.set()
+            if tg_token and tg_chat:
+                send_telegram_html(
+                    tg_token,
+                    tg_chat,
+                    f"🛑 <b>TRAVA DE RISCO</b>\n{html.escape(risk_hit)}",
+                )
             return (
                 jsonify(
                     {
                         "ok": False,
                         "order_executed": False,
+                        "order_error": risk_hit,
+                        "stop_reason": risk_hit,
                         "account_mode": account_mode,
+                        "telegram_sent": bool(tg_token and tg_chat),
                         "message": risk_hit,
                     }
                 ),
@@ -1713,6 +1868,7 @@ def api_trade_execute() -> tuple[Response, int] | Response:
                 direction,
                 expiration_min,
                 market_type,
+                account_mode,
             )
             if ok_buy and oid is not None:
                 order_id = oid
@@ -1725,25 +1881,32 @@ def api_trade_execute() -> tuple[Response, int] | Response:
 
     tg_sent = False
     tg_error: Optional[str] = None
-    if send_tg and tg_token and tg_chat:
-        emoji = "🟢" if direction == "CALL" else "🔴"
-        order_line = (
-            f"Ordem #{html.escape(str(order_id))} ({executed_market.upper()} ${amount:.2f})"
-            if order_executed and order_id
-            else (f"Ordem falhou: {html.escape(order_error)}" if auto_trade and order_error else "Somente Sinal")
-        )
-        msg_lines = [
-            f"<b>{emoji} SINAL {direction} — {html.escape(asset_name)}</b>",
-            f"• Timeframe: <code>M{max(1, timeframe // 60)} ({timeframe}s)</code> | Exp: <code>{expiration_min}m</code>",
-            f"• Preço (vela fechada): <code>{price:.5f}</code>",
-            f"• Estratégia/Script: {html.escape(source_label)}",
-            f"• Conta: <b>{html.escape(account_mode)}</b> | {order_line}",
-        ]
-        if conditions_lines:
-            msg_lines.append("• Critérios: " + html.escape(" · ".join(conditions_lines[:4])))
-        tg_sent, tg_err_desc = send_telegram_html(tg_token, tg_chat, "\n".join(msg_lines))
-        if not tg_sent:
-            tg_error = tg_err_desc
+    if send_tg:
+        if tg_token and tg_chat:
+            emoji = "🟢" if direction == "CALL" else "🔴"
+            order_line = (
+                f"Ordem #{html.escape(str(order_id))} ({executed_market.upper()} ${amount:.2f})"
+                if order_executed and order_id
+                else (
+                    f"⚠️ Ordem falhou: {html.escape(order_error)}"
+                    if auto_trade and order_error
+                    else "Somente Sinal"
+                )
+            )
+            msg_lines = [
+                f"<b>{emoji} SINAL {direction} — {html.escape(asset_name)}</b>",
+                f"• Timeframe: <code>M{max(1, timeframe // 60)} ({timeframe}s)</code> | Exp: <code>{expiration_min}m</code>",
+                f"• Preço (vela fechada): <code>{price:.5f}</code>",
+                f"• Estratégia/Script: {html.escape(source_label)}",
+                f"• Conta: <b>{html.escape(account_mode)}</b> | {order_line}",
+            ]
+            if conditions_lines:
+                msg_lines.append("• Critérios: " + html.escape(" · ".join(conditions_lines[:4])))
+            tg_sent, tg_err_desc = send_telegram_html(tg_token, tg_chat, "\n".join(msg_lines))
+            if not tg_sent:
+                tg_error = tg_err_desc
+        else:
+            tg_error = "Bot Token ou Chat ID do Telegram não configurado."
 
     sig_id = str(uuid.uuid4())
     sig_entry = {
@@ -1757,6 +1920,8 @@ def api_trade_execute() -> tuple[Response, int] | Response:
         "telegram_error": tg_error,
         "order_id": order_id,
         "order_executed": order_executed,
+        "order_error": order_error or None,
+        "amount": amount if order_executed else None,
         "result": "PENDING",
         "source": source_label,
         "account_mode": account_mode,
@@ -1795,6 +1960,7 @@ def api_trade_execute() -> tuple[Response, int] | Response:
             "duplicate": False,
             "order_executed": order_executed,
             "order_id": order_id,
+            "order_error": order_error or None,
             "market_type": executed_market,
             "account_mode": account_mode,
             "telegram_sent": tg_sent,
@@ -1909,6 +2075,42 @@ def api_telegram_test() -> tuple[Response, int] | Response:
         state["telegram_chat_id"] = chat_id
 
     return jsonify({"ok": True, "message": "Mensagem de teste enviada ao Telegram!"})
+
+
+@app.route("/api/telegram/send", methods=["POST"])
+def api_telegram_send() -> tuple[Response, int] | Response:
+    body = _json_body()
+    token = str(body.get("bot_token") or body.get("telegram_token") or "").strip()
+    chat_id = str(body.get("chat_id") or body.get("telegram_chat_id") or "").strip()
+    raw_text = str(body.get("text") or "").strip()[:2000]
+
+    with state_lock:
+        if not token:
+            token = str(state["telegram_token"] or "").strip()
+        if not chat_id:
+            chat_id = str(state["telegram_chat_id"] or "").strip()
+
+    if not token or not chat_id or not raw_text:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "sent": False,
+                    "message": "Informe Bot Token, Chat ID e o texto da mensagem.",
+                }
+            ),
+            400,
+        )
+
+    ok, err_desc = send_telegram_html(token, chat_id, html.escape(raw_text))
+    if not ok:
+        return jsonify({"ok": False, "sent": False, "message": err_desc}), 400
+
+    with state_lock:
+        state["telegram_token"] = token
+        state["telegram_chat_id"] = chat_id
+
+    return jsonify({"ok": True, "sent": True, "message": f"Mensagem enviada ao Telegram ({chat_id})."})
 
 
 if __name__ == "__main__":

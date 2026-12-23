@@ -165,11 +165,17 @@ async function requestJson<T>(
 
     if (!response.ok) {
       const obj = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
-      const detail =
+      const rawDetail =
         (typeof obj?.message === 'string' && obj.message) ||
         (typeof obj?.detail === 'string' && obj.detail) ||
         (typeof obj?.error === 'string' && obj.error) ||
         null;
+      let detail = rawDetail;
+      if (detail && /<(!doctype|html|head|body|title|h1|p)\b/i.test(detail)) {
+        const titleMatch = detail.match(/<title>([^<]+)<\/title>/i);
+        const heading = titleMatch?.[1]?.trim() || `Erro HTTP ${response.status}`;
+        detail = `${heading} em ${endpoint}. Verifique se o server.py está atualizado no servidor.`;
+      }
       const suggestedChatId =
         typeof obj?.suggested_chat_id === 'string' ? obj.suggested_chat_id : undefined;
 
@@ -523,12 +529,17 @@ export const backendApi = {
     sessionToken?: string | null,
     timeoutMs: number = 15000,
   ): Promise<TradeExecuteResponse> {
+    const payload = {
+      ...body,
+      bot_token: body.telegram_token,
+      chat_id: body.telegram_chat_id,
+    };
     return requestJson<TradeExecuteResponse>(
       backendUrl,
       '/api/trade/execute',
       {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: JSON.stringify(payload),
       },
       sessionToken,
       timeoutMs,

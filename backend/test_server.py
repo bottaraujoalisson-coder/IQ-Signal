@@ -388,7 +388,7 @@ class ServerContractTestCase(unittest.TestCase):
         api_inst = server.state["api"]
         assert api_inst is not None
 
-        with patch("server.send_telegram", return_value=(True, None)), patch(
+        with patch("server.send_telegram_html", return_value=(True, "")) as mock_tg, patch(
             "server._resolve_signal_outcome_daemon"
         ):
             # 1. Digital CALL on Asset 1 (PRACTICE) -> must pass lowercase "call"
@@ -410,9 +410,11 @@ class ServerContractTestCase(unittest.TestCase):
             ).get_json()
             self.assertTrue(r1["ok"])
             self.assertTrue(r1["order_executed"])
+            self.assertTrue(r1["telegram_sent"])
             self.assertEqual(r1["market_type"], "digital")
             self.assertEqual(r1["account_mode"], "PRACTICE")
             self.assertEqual(api_inst.digital_calls[-1], ("EURUSD-OTC", 10.0, "call", 5))
+            self.assertEqual(mock_tg.call_count, 1)
 
             # 2. Duplicate closed-candle signal must be deduplicated (never double-open!)
             r_dup = self.client.post(
@@ -453,9 +455,70 @@ class ServerContractTestCase(unittest.TestCase):
             ).get_json()
             self.assertTrue(r2["ok"])
             self.assertTrue(r2["order_executed"])
+            self.assertTrue(r2["telegram_sent"])
             self.assertEqual(r2["market_type"], "binary")
             self.assertEqual(r2["account_mode"], "REAL")
             self.assertEqual(api_inst.binary_calls[-1], (15.0, "GBPUSD-OTC", "put", 5))
+
+            # 4. Both digital & binary fail on XRPUSD -> NEVER 500, returns order_error, STILL sends Telegram!
+            api_inst.fail_binary = True
+            r3_resp = self.client.post(
+                "/api/trade/execute",
+                json={
+                    "asset": "XRPUSD",
+                    "direction": "PUT",
+                    "timeframe": 60,
+                    "expiration": 1,
+                    "price": 0.76585,
+                    "entry_candle_to": 1700001900,
+                    "source": "CONFLUENCIA V4 AUTO",
+                    "auto_trade": True,
+                    "market_type": "digital",
+                    "amount": 2.0,
+                    "telegram_token": "222:BBB",
+                    "telegram_chat_id": "8848171479",
+                },
+            )
+            self.assertEqual(r3_resp.status_code, 200)
+            r3 = r3_resp.get_json()
+            self.assertTrue(r3["ok"])
+            self.assertFalse(r3["order_executed"])
+            self.assertTrue(r3["telegram_sent"])
+            self.assertIn("asset_closed_digital", r3["order_error"])
+            self.assertIn("asset_closed_binary", r3["order_error"])
+            self.assertEqual(server.state["telegram_chat_id"], "8848171479")
+
+            # 5. Somente Sinal (auto_trade=False) -> skips order placement, still sends Telegram
+            before_bin = len(api_inst.binary_calls)
+            r4 = self.client.post(
+                "/api/trade/execute",
+                json={
+                    "asset": "XRPUSD",
+                    "direction": "CALL",
+                    "timeframe": 60,
+                    "expiration": 1,
+                    "price": 0.76610,
+                    "entry_candle_to": 1700001960,
+                    "source": "CONFLUENCIA V4 AUTO",
+                    "auto_trade": False,
+                },
+            ).get_json()
+            self.assertTrue(r4["ok"])
+            self.assertFalse(r4["order_executed"])
+            self.assertTrue(r4["telegram_sent"])
+            self.assertEqual(len(api_inst.binary_calls), before_bin)
+
+    def test_valid_order_id_validator_rejects_broker_error_strings(self) -> None:
+        self.assertTrue(server._is_valid_order_id(123456789))
+        self.assertTrue(server._is_valid_order_id("987654321"))
+        self.assertTrue(server._is_valid_order_id("DIG-1"))
+        self.assertFalse(server._is_valid_order_id(None))
+        self.assertFalse(server._is_valid_order_id(False))
+        self.assertFalse(server._is_valid_order_id(True))
+        self.assertFalse(server._is_valid_order_id(0))
+        self.assertFalse(server._is_valid_order_id("0"))
+        self.assertFalse(server._is_valid_order_id("Active is closed"))
+        self.assertFalse(server._is_valid_order_id({"message": "error"}))
 
 
 if __name__ == "__main__":

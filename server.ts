@@ -256,7 +256,7 @@ async function createServer() {
     });
   });
 
-  app.get('/api/download/server-py', (_req: Request, res: Response) => {
+  const serveServerPy = (_req: Request, res: Response) => {
     const filePath = path.resolve(process.cwd(), 'server.py');
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ ok: false, message: 'Arquivo server.py não encontrado.' });
@@ -265,7 +265,9 @@ async function createServer() {
     res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="server.py"');
     res.sendFile(filePath);
-  });
+  };
+  app.get('/api/download/server-py', serveServerPy);
+  app.get('/server.py', serveServerPy);
 
   app.post('/api/connect', connectLimiter, async (req: Request, res: Response) => {
     try {

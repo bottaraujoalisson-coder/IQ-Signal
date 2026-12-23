@@ -152,7 +152,7 @@ export function ConnectionPanel({
                   Termux / Local (:8000)
                 </button>
                 <a
-                  href="/api/download/server-py"
+                  href="/server.py"
                   download="server.py"
                   data-testid="download-server-py-link"
                   className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"

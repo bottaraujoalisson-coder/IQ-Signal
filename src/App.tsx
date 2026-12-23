@@ -1028,6 +1028,8 @@ export default function App() {
             sessionTokenRef.current,
           )
           .then((res) => {
+            const effectiveOrderError =
+              res.order_error ?? (!res.order_executed && isAutoTrade ? res.message ?? null : null);
             clientSignalsRef.current = clientSignalsRef.current.map((item) =>
               item.id === localId
                 ? {
@@ -1035,7 +1037,7 @@ export default function App() {
                     id: res.signal?.id ?? item.id,
                     order_id: res.order_id ?? item.order_id,
                     order_executed: Boolean(res.order_executed),
-                    order_error: res.order_error ?? null,
+                    order_error: effectiveOrderError,
                     market_type: res.market_type ?? item.market_type,
                     account_mode: res.account_mode ?? item.account_mode,
                     telegram_sent: Boolean(res.telegram_sent),
@@ -1051,11 +1053,11 @@ export default function App() {
                 'ORDEM',
                 `Ordem ${trigger.direction} aberta em ${cleanAsset} [${(res.market_type ?? tradeCfg.marketType).toUpperCase()} · ${res.account_mode ?? accountModeRef.current}] · Valor ${formatCurrency(tradeCfg.amount)} · Exp ${expMin}m · ID #${res.order_id ?? 'OK'}.`,
               );
-            } else if (isAutoTrade && res.order_error) {
+            } else if (isAutoTrade && effectiveOrderError) {
               appendLog(
                 'error',
                 'ORDEM',
-                `Falha ao abrir ordem ${trigger.direction} em ${cleanAsset}: ${res.order_error}`,
+                `Falha ao abrir ordem ${trigger.direction} em ${cleanAsset}: ${effectiveOrderError}`,
               );
             }
 
@@ -1081,7 +1083,13 @@ export default function App() {
                 : 'Erro ao acionar /api/trade/execute no backend.';
             clientSignalsRef.current = clientSignalsRef.current.map((item) =>
               item.id === localId
-                ? { ...item, order_executed: false, order_error: errMsg }
+                ? {
+                    ...item,
+                    order_executed: false,
+                    order_error: isAutoTrade ? errMsg : null,
+                    telegram_sent: false,
+                    telegram_error: errMsg,
+                  }
                 : item,
             );
             syncMergedSignalsState();

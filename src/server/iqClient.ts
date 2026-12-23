@@ -1718,8 +1718,16 @@ export class IqReadOnlySession {
       return { orderId: null, marketType: preferredMarket };
     }
 
-    const slotExpirationMin = expirationMin ?? getExpirationMinutesForTimeframe(timeframe);
-    const expired = triggerCandleToSec + timeframe;
+    const slotExpirationMin = Math.max(1, Math.floor(expirationMin ?? getExpirationMinutesForTimeframe(timeframe)));
+    const expSec = Math.max(60, slotExpirationMin * 60);
+    const nowSec = Math.floor(this.getSyncedNowMs() / 1000);
+    let expired = triggerCandleToSec + expSec;
+    if (expired < nowSec + 30) {
+      expired = (Math.floor(nowSec / 60) + slotExpirationMin) * 60;
+      if (expired < nowSec + 30) {
+        expired += 60;
+      }
+    }
     const action = direction.toLowerCase();
 
     const tryDigital = async (): Promise<string | null> => {
@@ -1953,7 +1961,17 @@ export class IqReadOnlySession {
     const amount = Math.max(1, Number(req.amount ?? this.tradeAmount) || 2);
     const shouldAutoTrade = typeof req.auto_trade === 'boolean' ? req.auto_trade : this.autoTrade;
     const preferredMarket: MarketType =
-      req.market_type === 'digital' ? 'digital' : this.marketType;
+      req.market_type === 'digital'
+        ? 'digital'
+        : req.market_type === 'binary'
+          ? 'binary'
+          : this.marketType;
+
+    const tgToken = req.telegram_token?.trim() || this.telegramToken;
+    const tgChatId = req.telegram_chat_id?.trim() || this.telegramChatId;
+    if (tgToken && tgChatId) {
+      this.updateTelegramConfig(tgToken, tgChatId);
+    }
 
     const existing = this.signals.find(
       (s) =>
@@ -1967,33 +1985,65 @@ export class IqReadOnlySession {
         duplicate: true,
         order_executed: Boolean(existing.order_executed),
         order_id: existing.order_id ?? null,
+        order_error: existing.order_error ?? null,
         market_type: existing.market_type ?? preferredMarket,
         account_mode: this.accountMode,
         telegram_sent: existing.telegram_sent,
+        telegram_error: existing.telegram_error ?? null,
         signal: existing,
         message: 'Sinal já registrado para esta vela fechada.',
       };
     }
 
+    const riskHit = shouldAutoTrade
+      ? checkRiskLimits(this.sessionPnl, this.stopWin, this.stopLoss)
+      : null;
+    if (riskHit) {
+      this.stopReason = riskHit;
+      this.stopMonitor();
+      return {
+        ok: false,
+        order_executed: false,
+        order_error: riskHit,
+        stop_reason: riskHit,
+        account_mode: this.accountMode,
+        telegram_sent: false,
+        message: riskHit,
+      };
+    }
+
     const matchedSlot = Array.from(this.slots.values()).find((s) => s.asset === asset);
-    const activeId = matchedSlot?.activeId ?? STANDARD_IQ_ACTIVES[asset] ?? 0;
+    const activeId =
+      matchedSlot?.activeId ??
+      this.activeIdMap[asset] ??
+      this.activeCatalog.get(asset)?.id ??
+      STANDARD_IQ_ACTIVES[asset] ??
+      0;
 
     let orderId: string | null = null;
     let usedMarket: MarketType = preferredMarket;
     let orderExecuted = false;
-    if (shouldAutoTrade && activeId > 0) {
-      const orderRes = await this.placeIqOrderWithMarket(
-        activeId,
-        timeframe,
-        direction,
-        req.entry_candle_to,
-        preferredMarket,
-        amount,
-        expirationMin,
-      );
-      orderId = orderRes.orderId;
-      usedMarket = orderRes.marketType;
-      orderExecuted = Boolean(orderId);
+    let orderError: string | null = null;
+    if (shouldAutoTrade) {
+      if (activeId > 0) {
+        const orderRes = await this.placeIqOrderWithMarket(
+          activeId,
+          timeframe,
+          direction,
+          req.entry_candle_to,
+          preferredMarket,
+          amount,
+          expirationMin,
+        );
+        orderId = orderRes.orderId;
+        usedMarket = orderRes.marketType;
+        orderExecuted = Boolean(orderId);
+        if (!orderExecuted) {
+          orderError = `Corretora recusou a abertura da ordem em ${asset} (${preferredMarket.toUpperCase()} e fallback).`;
+        }
+      } else {
+        orderError = `Ativo ${asset} sem ID ativo mapeado na IQ Option.`;
+      }
     }
 
     this.signalCounter += 1;
@@ -2008,6 +2058,8 @@ export class IqReadOnlySession {
       source: req.script_name || req.source || 'QuadCode Lua',
       order_id: orderId,
       order_executed: orderExecuted,
+      order_error: orderError,
+      amount: orderExecuted ? amount : undefined,
       result: 'PENDING',
       pnl: null,
       result_telegram_sent: false,
@@ -2018,16 +2070,18 @@ export class IqReadOnlySession {
       entry_candle_to: req.entry_candle_to,
     };
 
-    const tgToken = req.telegram_token?.trim() || this.telegramToken;
-    const tgChatId = req.telegram_chat_id?.trim() || this.telegramChatId;
-    if (req.send_telegram !== false && tgToken && tgChatId) {
-      const tgResult = await sendTelegramMessage(
-        tgToken,
-        tgChatId,
-        formatTelegramSignalMessage(signal),
-      );
-      signal.telegram_sent = tgResult.ok;
-      signal.telegram_error = tgResult.ok ? null : tgResult.error;
+    if (req.send_telegram !== false) {
+      if (tgToken && tgChatId) {
+        const tgResult = await sendTelegramMessage(
+          tgToken,
+          tgChatId,
+          formatTelegramSignalMessage(signal),
+        );
+        signal.telegram_sent = tgResult.ok;
+        signal.telegram_error = tgResult.ok ? null : tgResult.error;
+      } else {
+        signal.telegram_error = 'Bot Token ou Chat ID do Telegram não configurado.';
+      }
     }
 
     this.signals = [signal, ...this.signals].slice(0, 150);
@@ -2046,6 +2100,7 @@ export class IqReadOnlySession {
       duplicate: false,
       order_executed: orderExecuted,
       order_id: orderId,
+      order_error: orderError,
       market_type: usedMarket,
       account_mode: this.accountMode,
       telegram_sent: signal.telegram_sent,
@@ -2053,7 +2108,7 @@ export class IqReadOnlySession {
       signal,
       message: orderExecuted
         ? `Ordem #${orderId} executada em ${asset} (${usedMarket.toUpperCase()}).`
-        : `Sinal ${direction} registrado em ${asset}.`,
+        : orderError ?? `Sinal ${direction} registrado em ${asset}.`,
     };
   }
 

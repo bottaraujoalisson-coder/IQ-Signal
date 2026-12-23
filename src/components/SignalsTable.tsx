@@ -169,7 +169,9 @@ export function SignalsTable({ signals, onClearSignals, canClear }: SignalsTable
                       <span>{formatTime(sig.timestamp)}</span>
                       {typeof sig.trigger_seconds_left === 'number' && (
                         <span className="block text-[10px] text-slate-500">
-                          -{sig.trigger_seconds_left}s vela
+                          {sig.trigger_seconds_left === 0
+                            ? 'Fechamento'
+                            : `-${sig.trigger_seconds_left}s vela`}
                         </span>
                       )}
                     </td>
@@ -205,9 +207,28 @@ export function SignalsTable({ signals, onClearSignals, canClear }: SignalsTable
                     </td>
                     <td className="py-2.5 px-3.5 whitespace-nowrap">
                       {sig.order_executed && sig.order_id ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 font-mono text-[11px] font-semibold text-blue-300">
-                          {sig.order_id}
-                        </span>
+                        <div className="flex flex-col items-start gap-0.5">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 font-mono text-[11px] font-semibold text-blue-300">
+                            #{sig.order_id}
+                          </span>
+                          {(sig.market_type || sig.account_mode) && (
+                            <span className="font-mono text-[10px] text-slate-500 uppercase">
+                              {[sig.market_type, sig.account_mode].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                      ) : sig.order_error ? (
+                        <div
+                          title={sig.order_error}
+                          className="flex flex-col items-start gap-0.5 max-w-[165px]"
+                        >
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-[11px] font-medium text-rose-300">
+                            Falha na Ordem
+                          </span>
+                          <span className="text-[10px] text-rose-400/80 truncate max-w-[165px]">
+                            {sig.order_error}
+                          </span>
+                        </div>
                       ) : (
                         <span className="text-xs text-slate-500">Somente Sinal</span>
                       )}
