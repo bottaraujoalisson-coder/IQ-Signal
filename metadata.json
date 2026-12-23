@@ -1,0 +1,6 @@
+{
+  "name": "IQ Signal Monitor",
+  "description": "Dashboard financeiro somente leitura para monitoramento de sinais da IQ Option via backend local Python com envio para o Telegram e modo simulação integrado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
