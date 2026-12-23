@@ -523,23 +523,19 @@ class ServerContractTestCase(unittest.TestCase):
     def test_binary_op_discovery_digital_utc_and_strike_list_fallback(self) -> None:
         now_ts = int(time.time())
 
-        # 1. Binary discovers open GBPNZD-op (1912) when base GBPNZD (103) is suspended,
-        #    and NEVER overwrites ACTIVES["GBPNZD"] (keeps candle stream intact).
+        # 1. Binary discovers open GBPNZD-op (1912) from background cache without blocking
+        #    WebSocket during execute_iq_order, and NEVER overwrites ACTIVES["GBPNZD"].
         fake_const = types.SimpleNamespace(ACTIVES={"GBPNZD": 103, "GBPNZD-OTC": 1999})
         with patch.object(server, "iq_constants", fake_const):
-            with server.state_lock:
-                server.state["open_instruments_cache"] = {
-                    "updated_at": 0.0,
-                    "turbo": {},
-                    "binary": {},
-                    "digital": {},
-                }
-
             class OpBinaryApi:
+                def __init__(self):
+                    self.init_calls = 0
+
                 def check_connect(self):
                     return True
 
                 def get_all_init_v2(self):
+                    self.init_calls += 1
                     return {
                         "turbo": {
                             "actives": {
@@ -574,12 +570,17 @@ class ServerContractTestCase(unittest.TestCase):
                         return True, 987654321
                     return False, "Cannot purchase an option (the asset is not available at the moment)."
 
+            op_api = OpBinaryApi()
+            server._refresh_open_instruments_cache(op_api, force=True)
+            self.assertEqual(op_api.init_calls, 1)
+
             ok, oid, mkt, err = server.execute_iq_order(
-                OpBinaryApi(), "GBPNZD", 2.0, "PUT", 1, "binary", "PRACTICE"
+                op_api, "GBPNZD", 2.0, "PUT", 1, "binary", "PRACTICE"
             )
             self.assertTrue(ok, err)
             self.assertEqual(oid, "987654321")
             self.assertEqual(mkt, "binary")
+            self.assertEqual(op_api.init_calls, 1)  # zero extra WS calls during order!
             self.assertEqual(fake_const.ACTIVES["GBPNZD"], 103)
             self.assertEqual(fake_const.ACTIVES["GBPNZD-op"], 1912)
 
@@ -609,18 +610,6 @@ class ServerContractTestCase(unittest.TestCase):
                 def check_connect(self):
                     return True
 
-                def get_digital_underlying_list_data(self):
-                    return {
-                        "underlying": [
-                            {
-                                "active_id": 103,
-                                "name": "GBPNZD",
-                                "is_suspended": False,
-                                "schedule": [{"open": now_ts - 600, "close": now_ts + 3600}],
-                            }
-                        ]
-                    }
-
                 def buy(self, amount, active, action, exp):
                     return False, "Cannot purchase an option (the asset is not available at the moment)."
 
@@ -641,14 +630,6 @@ class ServerContractTestCase(unittest.TestCase):
             self.assertEqual(sent_amt, 2.0)
 
             # 3. Strike-list Digital fallback when v2 returns invalid instrument & no inner place_v2
-            with server.state_lock:
-                server.state["open_instruments_cache"] = {
-                    "updated_at": 0.0,
-                    "turbo": {},
-                    "binary": {},
-                    "digital": {},
-                }
-
             class StrikeListApi:
                 def __init__(self):
                     self.unsubscribed = False
@@ -690,15 +671,54 @@ class ServerContractTestCase(unittest.TestCase):
             self.assertEqual(sl_api.bought_inst, "do103A20261223D133500T5MP237360")
             self.assertTrue(sl_api.unsubscribed)
 
-            # 4. Never crosses Non-OTC -> OTC even if only OTC is open
-            with server.state_lock:
-                server.state["open_instruments_cache"] = {
-                    "updated_at": 0.0,
-                    "turbo": {},
-                    "binary": {},
-                    "digital": {},
-                }
+            # 4. NEVER retries or fires duplicate orders on timeout
+            class SlowBinaryApi:
+                def __init__(self):
+                    self.buy_calls: list[str] = []
+                    self.digital_calls: list[str] = []
 
+                def check_connect(self):
+                    return True
+
+                def buy(self, amount, active, action, exp):
+                    self.buy_calls.append(active)
+                    time.sleep(0.6)
+                    return True, 111
+
+                def buy_digital_spot_v2(self, active, amount, action, exp):
+                    self.digital_calls.append(active)
+                    return True, 222
+
+            slow_api = SlowBinaryApi()
+            with patch.object(server, "ORDER_ATTEMPT_TIMEOUT_SEC", 0.2):
+                ok_to, oid_to, _, err_to = server.execute_iq_order(
+                    slow_api, "GBPNZD", 2.0, "PUT", 1, "binary", "PRACTICE"
+                )
+            self.assertFalse(ok_to)
+            self.assertIsNone(oid_to)
+            self.assertEqual(len(slow_api.buy_calls), 1)
+            self.assertEqual(len(slow_api.digital_calls), 0)
+            self.assertIn("duplicidade", err_to)
+
+            # 5. Exact broker outcome extraction from socket_option_closed (matches IQ Option notification)
+            mock_closed_api = types.SimpleNamespace(
+                api=types.SimpleNamespace(
+                    socket_option_closed={
+                        777: {
+                            "msg": {
+                                "win": "win",
+                                "amount": 100.0,
+                                "win_amount": 164.0,
+                                "close_quote": 172.6812,
+                            }
+                        }
+                    }
+                )
+            )
+            ext = server._extract_socket_option_closed(mock_closed_api, 777, 100.0)
+            self.assertEqual(ext, ("WIN", 64.0, 172.6812))
+
+            # 6. Never crosses Non-OTC -> OTC even if only OTC is open
             class OnlyOtcOpenApi:
                 def __init__(self):
                     self.tried: list[str] = []
@@ -727,6 +747,7 @@ class ServerContractTestCase(unittest.TestCase):
                     return False, "closed"
 
             otc_api = OnlyOtcOpenApi()
+            server._refresh_open_instruments_cache(otc_api, force=True)
             ok4, _, _, _ = server.execute_iq_order(
                 otc_api, "GBPNZD", 2.0, "PUT", 1, "binary", "PRACTICE"
             )

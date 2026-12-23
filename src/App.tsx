@@ -1034,12 +1034,13 @@ export default function App() {
               item.id === localId
                 ? {
                     ...item,
+                    ...(res.signal ?? {}),
                     id: res.signal?.id ?? item.id,
-                    order_id: res.order_id ?? item.order_id,
+                    order_id: res.order_id ?? res.signal?.order_id ?? item.order_id,
                     order_executed: Boolean(res.order_executed),
                     order_error: effectiveOrderError,
-                    market_type: res.market_type ?? item.market_type,
-                    account_mode: res.account_mode ?? item.account_mode,
+                    market_type: res.market_type ?? res.signal?.market_type ?? item.market_type,
+                    account_mode: res.account_mode ?? res.signal?.account_mode ?? item.account_mode,
                     telegram_sent: Boolean(res.telegram_sent),
                     telegram_error: res.telegram_error ?? null,
                   }
@@ -1666,7 +1667,9 @@ export default function App() {
 
             if (fallback.monitoring && frame.marketOpen && fullCandles.length > 0) {
               dispatchClientLiveTrigger(slot, evalResult, fullCandles);
-              resolvePendingClientSignals(frame.asset, timeframe, fullCandles);
+              if (modeRef.current === 'simulation') {
+                resolvePendingClientSignals(frame.asset, timeframe, fullCandles);
+              }
             }
 
             if (
@@ -2513,11 +2516,7 @@ export default function App() {
     };
 
     const backendStrategy: MonitorStartRequest['strategy'] =
-      primary.strategy === 'consecutive_candles'
-        ? 'consecutive_3'
-        : primary.strategy === 'custom_backend'
-          ? 'score_pro_v5'
-          : primary.strategy;
+      primary.strategy === 'custom_backend' ? 'score_pro_v5' : primary.strategy;
 
     const backendRequestBody = {
       assets: uniqueAssets,
