@@ -520,6 +520,219 @@ class ServerContractTestCase(unittest.TestCase):
         self.assertFalse(server._is_valid_order_id("Active is closed"))
         self.assertFalse(server._is_valid_order_id({"message": "error"}))
 
+    def test_binary_op_discovery_digital_utc_and_strike_list_fallback(self) -> None:
+        now_ts = int(time.time())
+
+        # 1. Binary discovers open GBPNZD-op (1912) when base GBPNZD (103) is suspended,
+        #    and NEVER overwrites ACTIVES["GBPNZD"] (keeps candle stream intact).
+        fake_const = types.SimpleNamespace(ACTIVES={"GBPNZD": 103, "GBPNZD-OTC": 1999})
+        with patch.object(server, "iq_constants", fake_const):
+            with server.state_lock:
+                server.state["open_instruments_cache"] = {
+                    "updated_at": 0.0,
+                    "turbo": {},
+                    "binary": {},
+                    "digital": {},
+                }
+
+            class OpBinaryApi:
+                def check_connect(self):
+                    return True
+
+                def get_all_init_v2(self):
+                    return {
+                        "turbo": {
+                            "actives": {
+                                "103": {
+                                    "id": 103,
+                                    "name": "front.GBPNZD",
+                                    "enabled": True,
+                                    "is_suspended": True,
+                                    "schedule": [[now_ts - 600, now_ts + 3600]],
+                                },
+                                "1912": {
+                                    "id": 1912,
+                                    "name": "front.GBPNZD-op",
+                                    "enabled": True,
+                                    "is_suspended": False,
+                                    "schedule": [[now_ts - 600, now_ts + 3600]],
+                                },
+                                "1999": {
+                                    "id": 1999,
+                                    "name": "front.GBPNZD-OTC",
+                                    "enabled": True,
+                                    "is_suspended": False,
+                                    "schedule": [[now_ts - 600, now_ts + 3600]],
+                                },
+                            }
+                        },
+                        "binary": {"actives": {}},
+                    }
+
+                def buy(self, amount, active, action, exp):
+                    if active == "GBPNZD-op" and fake_const.ACTIVES.get("GBPNZD-op") == 1912:
+                        return True, 987654321
+                    return False, "Cannot purchase an option (the asset is not available at the moment)."
+
+            ok, oid, mkt, err = server.execute_iq_order(
+                OpBinaryApi(), "GBPNZD", 2.0, "PUT", 1, "binary", "PRACTICE"
+            )
+            self.assertTrue(ok, err)
+            self.assertEqual(oid, "987654321")
+            self.assertEqual(mkt, "binary")
+            self.assertEqual(fake_const.ACTIVES["GBPNZD"], 103)
+            self.assertEqual(fake_const.ACTIVES["GBPNZD-op"], 1912)
+
+            # 2. Pure-UTC Digital Spot v2 bypasses iqoptionapi==7.1.1 local-TZ invalid instrument bug
+            with server.state_lock:
+                server.state["open_instruments_cache"] = {
+                    "updated_at": 0.0,
+                    "turbo": {},
+                    "binary": {},
+                    "digital": {},
+                }
+
+            class InnerWsApi:
+                def __init__(self):
+                    self.timesync = types.SimpleNamespace(server_timestamp=1700000105)
+                    self.digital_option_placed_id = None
+                    self.placed_calls: list[tuple[str, int, float]] = []
+
+                def place_digital_option_v2(self, inst_id: str, asset_id: int, amount: float):
+                    self.placed_calls.append((inst_id, asset_id, amount))
+                    self.digital_option_placed_id = 555666777
+
+            class UtcDigitalApi:
+                def __init__(self):
+                    self.api = InnerWsApi()
+
+                def check_connect(self):
+                    return True
+
+                def get_digital_underlying_list_data(self):
+                    return {
+                        "underlying": [
+                            {
+                                "active_id": 103,
+                                "name": "GBPNZD",
+                                "is_suspended": False,
+                                "schedule": [{"open": now_ts - 600, "close": now_ts + 3600}],
+                            }
+                        ]
+                    }
+
+                def buy(self, amount, active, action, exp):
+                    return False, "Cannot purchase an option (the asset is not available at the moment)."
+
+                def buy_digital_spot_v2(self, active, amount, action, exp):
+                    return False, {"code": "error_place_digital_order", "message": "invalid instrument"}
+
+            utc_api = UtcDigitalApi()
+            ok2, oid2, mkt2, err2 = server.execute_iq_order(
+                utc_api, "GBPNZD", 2.0, "PUT", 5, "binary", "PRACTICE"
+            )
+            self.assertTrue(ok2, err2)
+            self.assertEqual(oid2, "555666777")
+            self.assertEqual(mkt2, "digital")
+            self.assertEqual(len(utc_api.api.placed_calls), 1)
+            sent_inst, sent_aid, sent_amt = utc_api.api.placed_calls[0]
+            self.assertTrue(sent_inst.startswith("do103A") and sent_inst.endswith("00T5MPSPT"))
+            self.assertEqual(sent_aid, 103)
+            self.assertEqual(sent_amt, 2.0)
+
+            # 3. Strike-list Digital fallback when v2 returns invalid instrument & no inner place_v2
+            with server.state_lock:
+                server.state["open_instruments_cache"] = {
+                    "updated_at": 0.0,
+                    "turbo": {},
+                    "binary": {},
+                    "digital": {},
+                }
+
+            class StrikeListApi:
+                def __init__(self):
+                    self.unsubscribed = False
+                    self.bought_inst = ""
+
+                def check_connect(self):
+                    return True
+
+                def buy(self, amount, active, action, exp):
+                    return False, "Cannot purchase an option (the asset is not available at the moment)."
+
+                def buy_digital_spot_v2(self, active, amount, action, exp):
+                    return False, {"code": "error_place_digital_order", "message": "invalid instrument"}
+
+                def subscribe_strike_list(self, active, exp):
+                    pass
+
+                def get_realtime_strike_list(self, active, exp):
+                    return {
+                        "2.37300": {"call": "do103AC1", "put": "do103AP1"},
+                        "2.37360": {"call": "do103AC2", "put": "do103A20261223D133500T5MP237360"},
+                        "2.37420": {"call": "do103AC3", "put": "do103AP3"},
+                    }
+
+                def buy_digital(self, amount, inst_id):
+                    self.bought_inst = inst_id
+                    return True, 888999000
+
+                def unsubscribe_strike_list(self, active, exp):
+                    self.unsubscribed = True
+
+            sl_api = StrikeListApi()
+            ok3, oid3, mkt3, err3 = server.execute_iq_order(
+                sl_api, "GBPNZD", 2.0, "PUT", 5, "binary", "PRACTICE"
+            )
+            self.assertTrue(ok3, err3)
+            self.assertEqual(oid3, "888999000")
+            self.assertEqual(mkt3, "digital")
+            self.assertEqual(sl_api.bought_inst, "do103A20261223D133500T5MP237360")
+            self.assertTrue(sl_api.unsubscribed)
+
+            # 4. Never crosses Non-OTC -> OTC even if only OTC is open
+            with server.state_lock:
+                server.state["open_instruments_cache"] = {
+                    "updated_at": 0.0,
+                    "turbo": {},
+                    "binary": {},
+                    "digital": {},
+                }
+
+            class OnlyOtcOpenApi:
+                def __init__(self):
+                    self.tried: list[str] = []
+
+                def check_connect(self):
+                    return True
+
+                def get_all_init_v2(self):
+                    return {
+                        "turbo": {
+                            "actives": {
+                                "1999": {
+                                    "id": 1999,
+                                    "name": "front.GBPNZD-OTC",
+                                    "enabled": True,
+                                    "is_suspended": False,
+                                    "schedule": [[now_ts - 600, now_ts + 3600]],
+                                }
+                            }
+                        },
+                        "binary": {"actives": {}},
+                    }
+
+                def buy(self, amount, active, action, exp):
+                    self.tried.append(active)
+                    return False, "closed"
+
+            otc_api = OnlyOtcOpenApi()
+            ok4, _, _, _ = server.execute_iq_order(
+                otc_api, "GBPNZD", 2.0, "PUT", 1, "binary", "PRACTICE"
+            )
+            self.assertFalse(ok4)
+            self.assertFalse(any("OTC" in s.upper() for s in otc_api.tried))
+
 
 if __name__ == "__main__":
     unittest.main()

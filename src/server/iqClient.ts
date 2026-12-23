@@ -1732,11 +1732,19 @@ export class IqReadOnlySession {
 
     const tryDigital = async (): Promise<string | null> => {
       try {
+        const expDate = new Date(expired * 1000);
+        const yyyy = expDate.getUTCFullYear();
+        const mm = String(expDate.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(expDate.getUTCDate()).padStart(2, '0');
+        const hh = String(expDate.getUTCHours()).padStart(2, '0');
+        const mi = String(expDate.getUTCMinutes()).padStart(2, '0');
+        const sideChar = action === 'call' ? 'C' : 'P';
+        const instrumentId = `do${activeId}A${yyyy}${mm}${dd}D${hh}${mi}00T${slotExpirationMin}M${sideChar}SPT`;
         const res = (await this.sendWsRequest(
           'digital-options.place-digital-option',
           {
             user_balance_id: balanceId,
-            instrument_id: `do${activeId}A${slotExpirationMin}M`,
+            instrument_id: instrumentId,
             amount: String(amount),
             asset_id: activeId,
             instrument_index: 0,
