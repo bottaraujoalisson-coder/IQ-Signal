@@ -106,6 +106,29 @@ test('parseInitializationActives extracts market status, schedules, and resolves
   assert.equal(isIqActiveOpenAt(eurusd, 1_700_030_000), false);
 });
 
+test('parseInitializationActives preserves -OTC suffix from info.name even when info.ticker omits -OTC', () => {
+  const otcInit = parseInitializationActives({
+    turbo: {
+      actives: {
+        '1932': {
+          id: 1932,
+          name: 'front.APPLE-OTC',
+          ticker: 'AAPL',
+          description: 'Apple (OTC)',
+          enabled: true,
+          is_suspended: false,
+          option: { profit: { commission: 12 } },
+        },
+      },
+    },
+  });
+  const appleOtc = otcInit.get('APPLE-OTC');
+  assert.ok(appleOtc, 'APPLE-OTC must be preserved from info.name instead of stripped to AAPL');
+  assert.equal(appleOtc.category, 'otc');
+  assert.equal(appleOtc.payout, 88);
+  assert.equal(otcInit.has('AAPL'), false);
+});
+
 test('parseInitializationActives captures CFD stocks and payout commissions, plus digital/instruments/top-assets parsers', () => {
   const initCatalog = parseInitializationActives({
     cfd: {

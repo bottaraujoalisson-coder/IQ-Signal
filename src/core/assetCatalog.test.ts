@@ -5,6 +5,10 @@ import {
   buildSimulatedAssetCatalog,
   classifyAssetCategory,
   computeAssetCompositeScore,
+  ensureOtcSymbol,
+  filterOtcAssets,
+  isOtcAsset,
+  isOtcSymbol,
   normalizeBackendAssetsPayload,
   selectTop10VolatileBestRated,
 } from './assetCatalog.ts';
@@ -31,7 +35,7 @@ test('ASSET_METADATA_BY_SYMBOL provides complete multi-category catalog includin
   }
 
   assert.ok(stockCount >= 55, `Expected >= 55 stocks, got ${stockCount}`);
-  assert.ok(otcCount >= 20, `Expected >= 20 OTC assets, got ${otcCount}`);
+  assert.ok(otcCount >= 50, `Expected >= 50 OTC assets, got ${otcCount}`);
   assert.ok(forexCount >= 25, `Expected >= 25 Forex pairs, got ${forexCount}`);
   assert.ok(cryptoCount >= 12, `Expected >= 12 Crypto assets, got ${cryptoCount}`);
   assert.ok(commodityCount >= 4, `Expected >= 4 Commodities, got ${commodityCount}`);
@@ -49,53 +53,105 @@ test('classifyAssetCategory classifies stocks, OTC, forex, crypto, commodities, 
   assert.equal(classifyAssetCategory('US100', ['index']), 'indices');
 });
 
-test('selectTop10VolatileBestRated picks strictly OPEN top 10 ordered by volatility and rating', () => {
+test('isOtcSymbol, isOtcAsset, and ensureOtcSymbol strictly enforce OTC assets', () => {
+  assert.equal(isOtcSymbol('EURUSD-OTC'), true);
+  assert.equal(isOtcSymbol('eurusd_otc'), true);
+  assert.equal(isOtcSymbol('EURUSD'), false);
+  assert.equal(isOtcSymbol('BTCUSD'), false);
+  assert.equal(isOtcAsset('NVIDIA-OTC'), true);
+  assert.equal(isOtcAsset('NVDA'), false);
+
+  assert.equal(ensureOtcSymbol('eurusd'), 'EURUSD-OTC');
+  assert.equal(ensureOtcSymbol('EURUSD-OTC'), 'EURUSD-OTC');
+  assert.equal(ensureOtcSymbol('  eur/usd  '), 'EUR/USD-OTC');
+  assert.equal(ensureOtcSymbol(''), null);
+  assert.equal(ensureOtcSymbol('A'), null);
+});
+
+test('buildSimulatedAssetCatalog and selectTop10VolatileBestRated return strictly OTC top 40 ordered by volatility and rating', () => {
   const highVolOpen = computeAssetCompositeScore({ volatility: 96, payout: 90, popularity: 95 });
   const lowVolOpen = computeAssetCompositeScore({ volatility: 40, payout: 78, popularity: 60 });
   assert.ok(highVolOpen.score > lowVolOpen.score);
 
-  // Saturday noon UTC: only OTC and Crypto are open; stocks and spot Forex are closed
-  const saturdayMs = Date.UTC(2026, 11, 26, 12, 0, 0);
-  const satCatalog = buildSimulatedAssetCatalog(isSimulatedMarketOpen, saturdayMs);
-  const satTop10 = selectTop10VolatileBestRated(satCatalog);
+  // Even during Tuesday NYSE hours, ONLY OTC assets appear and top 40 are ranked descending by volatility + rating
+  const tuesdayNyseOpenMs = Date.UTC(2026, 11, 22, 15, 0, 0);
+  const tueCatalog = buildSimulatedAssetCatalog(isSimulatedMarketOpen, tuesdayNyseOpenMs);
+  assert.ok(tueCatalog.length >= 50, `Expected >= 50 OTC assets in catalog, got ${tueCatalog.length}`);
+  assert.ok(tueCatalog.every((a) => isOtcAsset(a) && a.category === 'otc'));
 
-  assert.equal(satTop10.length, 20);
-  for (let i = 0; i < satTop10.length; i++) {
-    assert.equal(satTop10[i].is_open, true, `Top 20 asset ${satTop10[i].symbol} must be OPEN`);
-    assert.notEqual(satTop10[i].category, 'stocks', 'Closed stocks must NOT appear in Saturday Top 20');
-    assert.notEqual(satTop10[i].category, 'forex', 'Closed Forex must NOT appear in Saturday Top 20');
+  const tueTop40 = selectTop10VolatileBestRated(tueCatalog);
+  assert.equal(tueTop40.length, 40);
+  for (let i = 0; i < tueTop40.length; i++) {
+    assert.equal(tueTop40[i].is_open, true, `Top 40 OTC asset ${tueTop40[i].symbol} must be OPEN`);
+    assert.equal(tueTop40[i].category, 'otc', `Top 40 asset ${tueTop40[i].symbol} must be OTC`);
+    assert.equal(isOtcSymbol(tueTop40[i].symbol), true);
     if (i > 0) {
-      assert.ok(satTop10[i - 1].score >= satTop10[i].score, 'Top 20 must be sorted descending by score');
+      assert.ok(
+        tueTop40[i - 1].score >= tueTop40[i].score,
+        'Top 40 OTC must be sorted descending by volatility + rating composite score',
+      );
     }
   }
 
-  // Tuesday 15:00 UTC (NYSE open): high-volatility stocks like NVDA / TSLA MUST enter the Top 20!
-  const tuesdayNyseOpenMs = Date.UTC(2026, 11, 22, 15, 0, 0);
-  const tueCatalog = buildSimulatedAssetCatalog(isSimulatedMarketOpen, tuesdayNyseOpenMs);
-  const tueTop10 = selectTop10VolatileBestRated(tueCatalog);
-  const tueSymbols = new Set(tueTop10.map((a) => a.symbol));
-
-  assert.equal(tueTop10.length, 20);
-  assert.ok(tueTop10.every((a) => a.is_open));
-  assert.ok(
-    tueSymbols.has('NVDA') || tueSymbols.has('TSLA'),
-    'High-volatility open US stocks should enter Top 20 during NYSE trading hours',
-  );
+  // Mixed catalog with high-score non-OTC assets must still exclude all non-OTC assets
+  const mixed = [
+    ...tueCatalog,
+    {
+      symbol: 'NVDA',
+      name: 'NVIDIA',
+      category: 'stocks' as const,
+      is_open: true,
+      markets: ['cfd'],
+      volatility: 99,
+      payout: 99,
+      popularity: 99,
+      rating: 99,
+      score: 99,
+    },
+    {
+      symbol: 'BTCUSD',
+      name: 'Bitcoin',
+      category: 'crypto' as const,
+      is_open: true,
+      markets: ['crypto'],
+      volatility: 99,
+      payout: 99,
+      popularity: 99,
+      rating: 99,
+      score: 99,
+    },
+  ];
+  const filteredMixed = filterOtcAssets(mixed);
+  assert.ok(filteredMixed.every((a) => isOtcAsset(a)));
+  const top40Mixed = selectTop10VolatileBestRated(mixed);
+  assert.equal(top40Mixed.length, 40);
+  assert.ok(top40Mixed.every((a) => isOtcAsset(a)));
 });
 
-test('normalizeBackendAssetsPayload enriches Flask server.py GET /api/assets string array response', () => {
+test('normalizeBackendAssetsPayload filters to OTC-only and merges with full 50+ OTC universe so Top 40 OTC always fills even if server returns only 14 OTC pairs', () => {
   const res = normalizeBackendAssetsPayload({
-    assets: ['EURUSD-OTC', 'GBPUSD-OTC', 'BTCUSD', 'NEWPAIR-OTC', 'eurusd-otc'],
+    assets: [
+      { symbol: 'EURUSD-OTC', is_open: false, volatility: 0, payout: 87 },
+      'GBPUSD-OTC',
+      'BTCUSD',
+      'NVDA',
+      'NEWPAIR-OTC',
+      'eurusd-otc',
+    ],
   });
   assert.equal(res.ok, true);
-  assert.equal(res.assets.length, 4);
-  assert.equal(res.open_count, 4);
+  assert.ok(res.assets.length >= 51, `Expected >= 51 merged OTC assets (50 catalog + NEWPAIR-OTC), got ${res.assets.length}`);
+  assert.equal(res.top10?.length, 40, 'Top 40 OTC must always fill 40 open OTC slots');
+  assert.ok(res.assets.every((a) => isOtcAsset(a) && a.category === 'otc'));
 
   const bySymbol = new Map(res.assets.map((a) => [a.symbol, a]));
   assert.equal(bySymbol.get('EURUSD-OTC')?.category, 'otc');
-  assert.equal(bySymbol.get('BTCUSD')?.category, 'crypto');
+  assert.equal(bySymbol.get('EURUSD-OTC')?.is_open, false, 'Live broker closed status must NOT be overwritten');
+  assert.equal(bySymbol.get('GBPUSD-OTC')?.category, 'otc');
   assert.equal(bySymbol.get('NEWPAIR-OTC')?.category, 'otc');
   assert.equal(bySymbol.get('NEWPAIR-OTC')?.is_open, true);
+  assert.equal(bySymbol.has('BTCUSD'), false, 'Non-OTC BTCUSD must be excluded');
+  assert.equal(bySymbol.has('NVDA'), false, 'Non-OTC NVDA must be excluded');
 });
 
 test('normalizeTelegramDetectPayload handles Flask server.py { ok, chat_id, chats } format', () => {
@@ -149,7 +205,8 @@ test('backendApi calls Flask server.py /health, /api/monitor/focus, /api/assets,
 
     const assets = await backendApi.getAssets(base);
     assert.equal(assets.ok, true);
-    assert.equal(assets.assets.length, 2);
+    assert.ok(assets.assets.length >= 50, `Expected merged OTC catalog >= 50, got ${assets.assets.length}`);
+    assert.equal(assets.top10?.length, 40);
 
     const tg = await backendApi.testTelegram(base, {
       telegram_token: '123:ABC',

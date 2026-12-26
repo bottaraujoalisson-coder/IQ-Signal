@@ -1,0 +1,246 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // 3. Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
+    function isValidUserVault(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'backendUrl',
+        'iqEmail',
+        'iqPassword',
+        'telegramToken',
+        'telegramChatId',
+        'globalTimeframe',
+        'globalStrategy',
+        'globalScriptId',
+        'consecutiveCandles',
+        'chartVisibleBars',
+        'autoTop20Enabled',
+        'operationMode',
+        'marketType',
+        'amount',
+        'stopWin',
+        'stopLoss',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'backendUrl',
+        'iqEmail',
+        'iqPassword',
+        'telegramToken',
+        'telegramChatId',
+        'globalTimeframe',
+        'globalStrategy',
+        'globalScriptId',
+        'consecutiveCandles',
+        'chartVisibleBars',
+        'autoTop20Enabled',
+        'operationMode',
+        'marketType',
+        'amount',
+        'stopWin',
+        'stopLoss',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+      && data.backendUrl is string && data.backendUrl.size() <= 256
+      && data.iqEmail is string && data.iqEmail.size() <= 160
+      && data.iqPassword is string && data.iqPassword.size() <= 256
+      && data.telegramToken is string && data.telegramToken.size() <= 256
+      && data.telegramChatId is string && data.telegramChatId.size() <= 64
+      && data.globalTimeframe is int && data.globalTimeframe in [60, 300, 900]
+      && data.globalStrategy is string && data.globalStrategy.size() <= 40
+      && data.globalStrategy in ['quadcode_script', 'sma100_macd_rsi', 'consecutive_candles', 'custom_backend']
+      && data.globalScriptId is string && data.globalScriptId.size() >= 1 && data.globalScriptId.size() <= 128 && data.globalScriptId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.consecutiveCandles is int && data.consecutiveCandles >= 2 && data.consecutiveCandles <= 10
+      && data.chartVisibleBars is int && data.chartVisibleBars >= 10 && data.chartVisibleBars <= 100
+      && data.autoTop20Enabled is bool
+      && data.operationMode is string && data.operationMode.size() <= 32 && data.operationMode in ['signals_only', 'auto_trade']
+      && data.marketType is string && data.marketType.size() <= 16 && data.marketType in ['binary', 'digital']
+      && (data.amount is int || data.amount is float) && data.amount >= 1 && data.amount <= 100000
+      && (data.stopWin is int || data.stopWin is float) && data.stopWin >= 1 && data.stopWin <= 1000000
+      && (data.stopLoss is int || data.stopLoss is float) && data.stopLoss >= 1 && data.stopLoss <= 1000000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserScript(data, userId, scriptId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'name',
+        'shortName',
+        'language',
+        'code',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'id',
+        'ownerId',
+        'name',
+        'shortName',
+        'language',
+        'code',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id is string && data.id == scriptId && isValidId(data.id)
+      && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.shortName is string && data.shortName.size() >= 1 && data.shortName.size() <= 40
+      && data.language is string && data.language.size() <= 20 && data.language in ['javascript', 'lua']
+      && data.code is string && data.code.size() >= 1 && data.code.size() <= 65536
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // 4. Master Gate Helper for User Subcollections
+    function ownsParentVault(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    // 5. Private User Vault (/users/{userId})
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserVault(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserVault(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update Credentials (IQ Option + Telegram + Backend URL)
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'backendUrl',
+            'iqEmail',
+            'iqPassword',
+            'telegramToken',
+            'telegramChatId',
+            'updatedAt'
+          ]) ||
+          // Action 2: Update Standardized Trading Preferences & Zoom
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'globalTimeframe',
+            'globalStrategy',
+            'globalScriptId',
+            'consecutiveCandles',
+            'chartVisibleBars',
+            'autoTop20Enabled',
+            'operationMode',
+            'marketType',
+            'amount',
+            'stopWin',
+            'stopLoss',
+            'updatedAt'
+          ]) ||
+          // Action 3: Full Vault Save (Credentials + Preferences)
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'backendUrl',
+            'iqEmail',
+            'iqPassword',
+            'telegramToken',
+            'telegramChatId',
+            'globalTimeframe',
+            'globalStrategy',
+            'globalScriptId',
+            'consecutiveCandles',
+            'chartVisibleBars',
+            'autoTop20Enabled',
+            'operationMode',
+            'marketType',
+            'amount',
+            'stopWin',
+            'stopLoss',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // 6. Custom JavaScript Scripts Subcollection (/users/{userId}/scripts/{scriptId})
+      match /scripts/{scriptId} {
+        allow get: if isValidId(userId)
+          && isValidId(scriptId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && ownsParentVault(userId);
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid
+          && ownsParentVault(userId);
+
+        allow create: if isValidId(userId)
+          && isValidId(scriptId)
+          && isOwner(userId)
+          && isValidUserScript(incoming(), userId, scriptId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsParentVault(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(scriptId)
+          && isOwner(userId)
+          && isValidUserScript(incoming(), userId, scriptId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'shortName',
+            'language',
+            'code',
+            'updatedAt'
+          ])
+          && ownsParentVault(userId);
+
+        allow delete: if isValidId(userId)
+          && isValidId(scriptId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && ownsParentVault(userId);
+      }
+    }
+  }
+}

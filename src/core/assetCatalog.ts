@@ -60,6 +60,33 @@ export const COMPLETE_IQ_ASSET_UNIVERSE: CatalogSeedAsset[] = [
   { symbol: 'MSFT-OTC', name: 'Microsoft (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1938, baseVolatility: 83, basePayout: 87, basePopularity: 90 },
   { symbol: 'NFLX-OTC', name: 'Netflix (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1939, baseVolatility: 88, basePayout: 86, basePopularity: 87 },
   { symbol: 'XAUUSD-OTC', name: 'Ouro / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1940, baseVolatility: 90, basePayout: 88, basePopularity: 94 },
+  { symbol: 'EURCAD-OTC', name: 'EUR/CAD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1941, baseVolatility: 82, basePayout: 87, basePopularity: 84 },
+  { symbol: 'EURNZD-OTC', name: 'EUR/NZD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1942, baseVolatility: 86, basePayout: 86, basePopularity: 82 },
+  { symbol: 'GBPAUD-OTC', name: 'GBP/AUD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1943, baseVolatility: 89, basePayout: 87, basePopularity: 86 },
+  { symbol: 'GBPCHF-OTC', name: 'GBP/CHF (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1944, baseVolatility: 84, basePayout: 86, basePopularity: 83 },
+  { symbol: 'CHFJPY-OTC', name: 'CHF/JPY (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1990, baseVolatility: 81, basePayout: 86, basePopularity: 81 },
+  { symbol: 'CADCHF-OTC', name: 'CAD/CHF (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1991, baseVolatility: 75, basePayout: 85, basePopularity: 78 },
+  { symbol: 'CADJPY-OTC', name: 'CAD/JPY (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1992, baseVolatility: 82, basePayout: 86, basePopularity: 80 },
+  { symbol: 'AUDCHF-OTC', name: 'AUD/CHF (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1993, baseVolatility: 76, basePayout: 85, basePopularity: 77 },
+  { symbol: 'EURCHF-OTC', name: 'EUR/CHF (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1994, baseVolatility: 73, basePayout: 85, basePopularity: 79 },
+  { symbol: 'NZDJPY-OTC', name: 'NZD/JPY (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1995, baseVolatility: 83, basePayout: 86, basePopularity: 80 },
+  { symbol: 'BTCUSD-OTC', name: 'Bitcoin / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1996, baseVolatility: 93, basePayout: 88, basePopularity: 96 },
+  { symbol: 'ETHUSD-OTC', name: 'Ethereum / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1997, baseVolatility: 91, basePayout: 87, basePopularity: 93 },
+  { symbol: 'SOLUSD-OTC', name: 'Solana / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1998, baseVolatility: 94, basePayout: 87, basePopularity: 92 },
+  { symbol: 'XRPUSD-OTC', name: 'Ripple XRP / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 1999, baseVolatility: 89, basePayout: 86, basePopularity: 89 },
+  { symbol: 'LTCUSD-OTC', name: 'Litecoin / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2001, baseVolatility: 85, basePayout: 86, basePopularity: 85 },
+  { symbol: 'DOGEUSD-OTC', name: 'Dogecoin / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2002, baseVolatility: 92, basePayout: 85, basePopularity: 88 },
+  { symbol: 'XAGUSD-OTC', name: 'Prata / USD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2003, baseVolatility: 88, basePayout: 87, basePopularity: 86 },
+  { symbol: 'US100-OTC', name: 'NASDAQ 100 (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2004, baseVolatility: 90, basePayout: 88, basePopularity: 94 },
+  { symbol: 'US500-OTC', name: 'S&P 500 (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2005, baseVolatility: 84, basePayout: 88, basePopularity: 93 },
+  { symbol: 'US30-OTC', name: 'Dow Jones 30 (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2006, baseVolatility: 82, basePayout: 87, basePopularity: 90 },
+  { symbol: 'AUDNZD-OTC', name: 'AUD/NZD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2007, baseVolatility: 74, basePayout: 85, basePopularity: 77 },
+  { symbol: 'GBPNZD-OTC', name: 'GBP/NZD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2008, baseVolatility: 87, basePayout: 86, basePopularity: 81 },
+  { symbol: 'USDMXN-OTC', name: 'USD/MXN (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2009, baseVolatility: 85, basePayout: 85, basePopularity: 79 },
+  { symbol: 'USDZAR-OTC', name: 'USD/ZAR (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2010, baseVolatility: 88, basePayout: 84, basePopularity: 78 },
+  { symbol: 'AMD-OTC', name: 'AMD (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2011, baseVolatility: 91, basePayout: 88, basePopularity: 91 },
+  { symbol: 'INTEL-OTC', name: 'Intel (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2012, baseVolatility: 83, basePayout: 86, basePopularity: 84 },
+  { symbol: 'NIKE-OTC', name: 'Nike (OTC)', category: 'otc', markets: ['binary', 'turbo', 'digital'], activeId: 2013, baseVolatility: 79, basePayout: 86, basePopularity: 83 },
 
   // ===================== AÇÕES / STOCKS (US, Global & B3) =====================
   { symbol: 'NVDA', name: 'NVIDIA Corp.', category: 'stocks', markets: ['cfd', 'binary', 'digital'], activeId: 252, baseVolatility: 96, basePayout: 89, basePopularity: 98 },
@@ -289,6 +316,44 @@ const INDEX_PATTERNS = [
   /^(SP500|SPX|NDX|DJI|NAS100|GER30|GER40|DAX|UK100|FTSE|JP225|NIKKEI|FRA40|CAC40|EU50|ESP35|AUS200|HK50|CN50|IBEX|SWI20|NETH25)/,
 ];
 
+export function isOtcSymbol(symbol: string): boolean {
+  const clean = symbol.trim().toUpperCase();
+  if (!clean) return false;
+  return (
+    clean.endsWith('-OTC') ||
+    clean.endsWith('_OTC') ||
+    clean.endsWith(' OTC') ||
+    /(?:^|[-_\s/])OTC$/.test(clean) ||
+    clean.includes('OTC')
+  );
+}
+
+export function isOtcAsset(
+  item: string | Pick<AvailableAssetItem, 'symbol' | 'category'>,
+): boolean {
+  if (typeof item === 'string') {
+    const clean = item.trim().toUpperCase();
+    if (!clean) return false;
+    const known = ASSET_METADATA_BY_SYMBOL.get(clean);
+    if (known) return known.category === 'otc' || isOtcSymbol(clean);
+    return isOtcSymbol(clean);
+  }
+  return item.category === 'otc' || isOtcSymbol(item.symbol);
+}
+
+/**
+ * Normalizes user-typed asset input and guarantees an OTC symbol suffix (`-OTC`).
+ * Examples: "eurusd" -> "EURUSD-OTC", "EURUSD-OTC" -> "EURUSD-OTC", "EUR/USD" -> "EUR/USD-OTC".
+ */
+export function ensureOtcSymbol(rawSymbol: string): string | null {
+  const clean = rawSymbol.trim().replace(/\s+/g, ' ').toUpperCase();
+  if (!clean || !/^[A-Z0-9._/:&+ -]{2,36}$/.test(clean)) return null;
+  if (isOtcSymbol(clean)) return clean;
+  const candidate = `${clean}-OTC`;
+  if (candidate.length > 36) return null;
+  return candidate;
+}
+
 export function classifyAssetCategory(symbol: string, markets: string[] = []): AssetCategory {
   const clean = symbol.trim().toUpperCase();
   if (!clean) return 'other';
@@ -296,7 +361,7 @@ export function classifyAssetCategory(symbol: string, markets: string[] = []): A
   const known = ASSET_METADATA_BY_SYMBOL.get(clean);
   if (known) return known.category;
 
-  if (clean.endsWith('-OTC') || clean.includes('OTC')) return 'otc';
+  if (isOtcSymbol(clean)) return 'otc';
   if (COMMODITY_SYMBOLS.has(clean) || markets.includes('commodity') || markets.includes('commodities')) {
     return 'commodities';
   }
@@ -355,21 +420,30 @@ export function computeAssetCompositeScore(params: {
 
 /**
  * Sorts an asset list with OPEN assets first, ordered by highest composite score
- * (volatility + rating/payout), then highest volatility, then payout, then symbol.
+ * (volatility + rating/payout), then highest volatility, then highest rating, then payout, then symbol.
  */
 export function sortCatalogAssets(assets: AvailableAssetItem[]): AvailableAssetItem[] {
   return [...assets].sort((a, b) => {
     if (a.is_open !== b.is_open) return a.is_open ? -1 : 1;
     if (b.score !== a.score) return b.score - a.score;
     if (b.volatility !== a.volatility) return b.volatility - a.volatility;
+    if (b.rating !== a.rating) return b.rating - a.rating;
     if (b.payout !== a.payout) return b.payout - a.payout;
     return a.symbol.localeCompare(b.symbol);
   });
 }
 
 /**
- * Selects up to 10 (`MAX_MONITOR_SLOTS`) OPEN assets with the highest volatility and best rating.
- * Closed assets are NEVER selected.
+ * Filters a catalog to OTC assets ONLY and sorts them automatically by
+ * open status, composite Volatility + Rating score, volatility, rating, and payout.
+ */
+export function filterOtcAssets(assets: AvailableAssetItem[]): AvailableAssetItem[] {
+  return sortCatalogAssets(assets.filter((item) => isOtcAsset(item)));
+}
+
+/**
+ * Selects up to 40 (`MAX_MONITOR_SLOTS`) OPEN OTC assets with the highest
+ * volatility and best rating rankings. Non-OTC and closed assets are excluded.
  */
 export function selectTop10VolatileBestRated(
   assets: AvailableAssetItem[],
@@ -378,7 +452,7 @@ export function selectTop10VolatileBestRated(
   const seen = new Set<string>();
   const openUnique: AvailableAssetItem[] = [];
 
-  for (const item of sortCatalogAssets(assets)) {
+  for (const item of filterOtcAssets(assets)) {
     if (!item.is_open) continue;
     const key = item.symbol.trim().toUpperCase();
     if (!key || seen.has(key)) continue;
@@ -390,9 +464,11 @@ export function selectTop10VolatileBestRated(
   return openUnique;
 }
 
+export const selectTop20OtcVolatileBestRated = selectTop10VolatileBestRated;
+
 /**
- * Builds the complete simulated catalog (120+ assets across Stocks, OTC, Forex, Crypto, Commodities, Indices)
- * with realistic market-hours status and deterministic-per-minute volatility fluctuation.
+ * Builds the OTC-only simulated catalog (50 IQ Option OTC assets)
+ * with realistic 24/7 market status and deterministic-per-minute volatility & rating rankings.
  */
 export function buildSimulatedAssetCatalog(
   isOpenFn: (symbol: string, nowMs: number) => boolean,
@@ -402,6 +478,8 @@ export function buildSimulatedAssetCatalog(
   const items: AvailableAssetItem[] = [];
 
   for (const seed of ASSET_METADATA_BY_SYMBOL.values()) {
+    if (seed.category !== 'otc' && !isOtcSymbol(seed.symbol)) continue;
+
     // Deterministic gentle oscillation (+/- 4 pts) per minute so live refresh reflects market pulse
     let hash = 2166136261;
     const key = `${seed.symbol}:${minuteBucket}`;
@@ -420,7 +498,7 @@ export function buildSimulatedAssetCatalog(
     items.push({
       symbol: seed.symbol,
       name: seed.name,
-      category: seed.category,
+      category: 'otc',
       is_open: isOpen,
       markets: [...seed.markets],
       active_id: seed.activeId,
@@ -433,6 +511,34 @@ export function buildSimulatedAssetCatalog(
   }
 
   return sortCatalogAssets(items);
+}
+
+/**
+ * Merges live broker OTC assets with the full 50-asset IQ Option OTC universe so the
+ * catalog NEVER collapses to only ~14 legacy opcodes when connected to `server.py` or IQ Option.
+ * Live broker entries (including their live open status, volatility, payout, and active_id)
+ * always take priority and are never overwritten.
+ */
+export function mergeOtcCatalogWithUniverse(
+  liveAssets: AvailableAssetItem[],
+  nowMs: number = Date.now(),
+): AvailableAssetItem[] {
+  const bySymbol = new Map<string, AvailableAssetItem>();
+
+  for (const item of filterOtcAssets(liveAssets)) {
+    const key = item.symbol.trim().toUpperCase();
+    if (!key || bySymbol.has(key)) continue;
+    bySymbol.set(key, { ...item, symbol: key, category: 'otc' });
+  }
+
+  const supplemental = buildSimulatedAssetCatalog(() => true, nowMs);
+  for (const fallbackItem of supplemental) {
+    const key = fallbackItem.symbol.trim().toUpperCase();
+    if (!key || bySymbol.has(key)) continue;
+    bySymbol.set(key, fallbackItem);
+  }
+
+  return sortCatalogAssets(Array.from(bySymbol.values()));
 }
 
 /**
@@ -537,7 +643,8 @@ export function normalizeBackendAssetsPayload(raw: unknown): AvailableAssetsResp
     }
   }
 
-  const sorted = sortCatalogAssets(normalized);
+  const sorted =
+    rawList.length > 0 ? mergeOtcCatalogWithUniverse(normalized) : filterOtcAssets(normalized);
   const openCount = sorted.filter((a) => a.is_open).length;
   const okFlag = typeof rawObj?.ok === 'boolean' ? rawObj.ok : sorted.length > 0 || Array.isArray(rawObj?.assets);
 

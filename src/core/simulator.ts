@@ -26,7 +26,8 @@ import {
   buildSimulatedAssetCatalog,
   selectTop10VolatileBestRated,
 } from './assetCatalog.ts';
-import { evaluateQuadCodeScript, extractLiveScriptSignal } from './quadcodeEngine.ts';
+import { extractLiveScriptSignal } from './quadcodeEngine.ts';
+import { evaluateStrategyScript } from './jsScriptEngine.ts';
 import {
   buildConsecutiveConditionsSummary,
   checkRiskLimits,
@@ -76,9 +77,9 @@ const ASSET_BASE_PRICES: Record<string, number> = {
   US500: 5980.0,
 };
 
-const CHART_WINDOW_BARS = 60;
+const CHART_WINDOW_BARS = 120;
 const MAX_SIM_HISTORY_SCRIPT = 260;
-const MAX_SIM_HISTORY_BASIC = 140;
+const MAX_SIM_HISTORY_BASIC = 160;
 const SIM_PAYOUT_RATE = 0.85;
 
 function getInitialAssetPrice(asset: string): number {
@@ -465,7 +466,7 @@ export class SimulationEngine {
       const bounds = getStandardCandleBounds(nowSec, timeframe);
 
       const minSeedBars =
-        strategy === 'quadcode_script' ? 235 : strategy === 'sma100_macd_rsi' ? 125 : 30;
+        strategy === 'quadcode_script' ? 235 : strategy === 'sma100_macd_rsi' ? 125 : 105;
       const prevLastTo = prev?.candles[prev.candles.length - 1]?.to ?? 0;
       const shouldReseed =
         !prev ||
@@ -814,7 +815,7 @@ export class SimulationEngine {
         slot.consecutiveThreshold,
       );
     } else if (slot.strategy === 'quadcode_script' && slot.scriptCode) {
-      const evalRes = evaluateQuadCodeScript(slot.scriptCode, slot.candles, {
+      const evalRes = evaluateStrategyScript(slot.scriptCode, slot.candles, {
         closedBarCount: closedCount,
       });
       if (evalRes.ok) {
@@ -830,7 +831,7 @@ export class SimulationEngine {
         slot.scriptName = evalRes.shortName || evalRes.instrumentName || slot.scriptName;
         if (slot.marketOpen) slot.error = null;
       } else {
-        slot.error = evalRes.error || 'Erro ao interpretar script QuadCode.';
+        slot.error = evalRes.error || 'Erro ao interpretar script JavaScript.';
       }
     }
   }
@@ -915,12 +916,12 @@ export class SimulationEngine {
         return null;
       }
 
-      const evalRes = evaluateQuadCodeScript(slot.scriptCode, slot.candles, {
+      const evalRes = evaluateStrategyScript(slot.scriptCode, slot.candles, {
         closedBarCount: closedCount,
       });
       slot.lastEvaluatedSignature = closedSig;
       if (!evalRes.ok) {
-        slot.error = evalRes.error || 'Erro ao executar script QuadCode.';
+        slot.error = evalRes.error || 'Erro ao executar script JavaScript.';
         return null;
       }
 

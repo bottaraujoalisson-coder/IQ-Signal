@@ -6,7 +6,7 @@ export type OperationMode = 'signals_only' | 'auto_trade';
 
 export type MarketType = 'binary' | 'digital';
 
-export type SignalResult = 'PENDING' | 'WIN' | 'LOSS' | 'TIE';
+export type SignalResult = 'PENDING' | 'WIN' | 'LOSS' | 'TIE' | 'FAILED' | 'UNKNOWN';
 
 export type ConnectionState = 'disconnected' | 'connected' | 'monitoring' | 'error';
 
@@ -16,13 +16,19 @@ export type StrategyType =
   | 'quadcode_script'
   | 'sma100_macd_rsi'
   | 'consecutive_candles'
-  | 'custom_backend';
+  | 'custom_backend'
+  | 'consecutive_3';
 
 export type SignalDirection = 'CALL' | 'PUT';
 
 export type CandleDirection = 'BULL' | 'BEAR' | 'DOJI';
 
-export const MAX_MONITOR_SLOTS = 20;
+export const MAX_MONITOR_SLOTS = 40;
+export const MIN_CHART_BARS = 10;
+export const MAX_CHART_BARS = 100;
+export const DEFAULT_CHART_BARS = 40;
+
+export type ScriptLanguage = 'javascript' | 'lua';
 
 export interface Candle {
   open: number;
@@ -55,6 +61,10 @@ export interface AccountModeResponse {
   ok?: boolean;
   mode: AccountMode;
   balance: number;
+  session_pnl?: number;
+  wins?: number;
+  losses?: number;
+  ties?: number;
   message?: string;
 }
 
@@ -72,6 +82,7 @@ export interface QuadCodeScriptDefinition {
   id: string;
   name: string;
   shortName: string;
+  language?: ScriptLanguage;
   code: string;
   updatedAt: string;
 }
@@ -270,6 +281,8 @@ export interface StatusResponse {
   stop_reason?: string | null;
   last_error?: string | null;
   seconds_to_close?: number;
+  server_time?: number;
+  max_assets?: number;
 }
 
 export interface MonitorStartRequest {
@@ -391,6 +404,7 @@ export interface SignalItem {
   order_error?: string | null;
   result?: SignalResult;
   pnl?: number | null;
+  pnl_estimated?: boolean;
   result_telegram_sent?: boolean;
   trigger_seconds_left?: number;
   account_mode?: AccountMode;

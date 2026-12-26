@@ -1,0 +1,200 @@
+{
+  "entities": {
+    "UserVault": {
+      "title": "UserVault",
+      "description": "Private per-user credentials and standardized trading monitor preferences strictly scoped to the authenticated owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "backendUrl": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Saved backend URL (e.g. Cloudflare Tunnel or localhost)."
+        },
+        "iqEmail": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "IQ Option account email stored privately for the owner."
+        },
+        "iqPassword": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "IQ Option account password stored privately for the owner."
+        },
+        "telegramToken": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Telegram Bot Token stored privately for the owner."
+        },
+        "telegramChatId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Telegram numeric Chat ID stored privately for the owner."
+        },
+        "globalTimeframe": {
+          "type": "number",
+          "enum": [60, 300, 900],
+          "description": "Standardized timeframe in seconds applied across all monitored assets."
+        },
+        "globalStrategy": {
+          "type": "string",
+          "maxLength": 40,
+          "enum": ["quadcode_script", "sma100_macd_rsi", "consecutive_candles", "custom_backend"],
+          "description": "Standardized strategy applied across all monitored assets."
+        },
+        "globalScriptId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of the active JavaScript strategy script applied to all assets."
+        },
+        "consecutiveCandles": {
+          "type": "number",
+          "description": "Consecutive candle threshold (2..10)."
+        },
+        "chartVisibleBars": {
+          "type": "number",
+          "description": "Dynamic chart zoom candle count (10..100)."
+        },
+        "autoTop20Enabled": {
+          "type": "boolean",
+          "description": "Whether Top 20 volatile open assets auto-load on connect."
+        },
+        "operationMode": {
+          "type": "string",
+          "maxLength": 32,
+          "enum": ["signals_only", "auto_trade"],
+          "description": "Global execution mode."
+        },
+        "marketType": {
+          "type": "string",
+          "maxLength": 16,
+          "enum": ["binary", "digital"],
+          "description": "Order market modality."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Order entry stake amount."
+        },
+        "stopWin": {
+          "type": "number",
+          "description": "Daily stop-win threshold."
+        },
+        "stopLoss": {
+          "type": "number",
+          "description": "Daily stop-loss threshold."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of vault creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "backendUrl",
+        "iqEmail",
+        "iqPassword",
+        "telegramToken",
+        "telegramChatId",
+        "globalTimeframe",
+        "globalStrategy",
+        "globalScriptId",
+        "consecutiveCandles",
+        "chartVisibleBars",
+        "autoTop20Enabled",
+        "operationMode",
+        "marketType",
+        "amount",
+        "stopWin",
+        "stopLoss",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserScript": {
+      "title": "UserScript",
+      "description": "Custom JavaScript trading indicator and signal script owned by a user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document identifier for the script."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the script owner."
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the script."
+        },
+        "shortName": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Short label for chart badges and Telegram alerts."
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 20,
+          "enum": ["javascript", "lua"],
+          "description": "Script language (defaults to javascript)."
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "Full script source code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of script creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "shortName",
+        "language",
+        "code",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserVault"
+      },
+      "description": "Private user vault storing IQ Option credentials, Telegram bot token/chat ID, and global standardized monitor preferences."
+    },
+    "/users/{userId}/scripts/{scriptId}": {
+      "schema": {
+        "$ref": "#/entities/UserScript"
+      },
+      "description": "Subcollection of custom JavaScript strategy scripts belonging exclusively to the parent user vault."
+    }
+  }
+}

@@ -2,9 +2,11 @@ import {
   ASSET_METADATA_BY_SYMBOL,
   classifyAssetCategory,
   computeAssetCompositeScore,
-  sortCatalogAssets,
+  isOtcSymbol,
+  mergeOtcCatalogWithUniverse,
 } from '../core/assetCatalog.ts';
-import { evaluateQuadCodeScript, extractLiveScriptSignal } from '../core/quadcodeEngine.ts';
+import { extractLiveScriptSignal } from '../core/quadcodeEngine.ts';
+import { evaluateStrategyScript } from '../core/jsScriptEngine.ts';
 import {
   buildConsecutiveConditionsSummary,
   checkRiskLimits,
@@ -351,11 +353,15 @@ export function parseInitializationActives(msg: unknown): Map<string, IqCatalogE
         option?: { profit?: { commission?: number } };
       };
 
-      const rawLabel =
-        (typeof info.ticker === 'string' && info.ticker.trim()) ||
-        (typeof info.name === 'string' && info.name.trim()) ||
-        '';
-      const cleanName = cleanIqAssetSymbol(rawLabel);
+      const nameCandidate =
+        typeof info.name === 'string' && info.name.trim() ? cleanIqAssetSymbol(info.name) : '';
+      const tickerCandidate =
+        typeof info.ticker === 'string' && info.ticker.trim() ? cleanIqAssetSymbol(info.ticker) : '';
+      const cleanName =
+        (nameCandidate && isOtcSymbol(nameCandidate) ? nameCandidate : '') ||
+        (tickerCandidate && isOtcSymbol(tickerCandidate) ? tickerCandidate : '') ||
+        tickerCandidate ||
+        nameCandidate;
       const numericId = Number(info.id ?? idStr);
       if (!cleanName || Number.isNaN(numericId) || numericId <= 0) continue;
 
@@ -453,12 +459,19 @@ export function parseInstrumentsPayload(
       is_suspended?: boolean;
       schedule?: unknown;
     };
-    const rawSym =
-      (typeof item.ticker === 'string' && item.ticker.trim()) ||
-      (typeof item.id === 'string' && item.id.trim()) ||
-      (typeof item.name === 'string' && item.name.trim()) ||
-      '';
-    const cleanName = cleanIqAssetSymbol(rawSym);
+    const idCandidate =
+      typeof item.id === 'string' && item.id.trim() ? cleanIqAssetSymbol(item.id) : '';
+    const nameCandidate =
+      typeof item.name === 'string' && item.name.trim() ? cleanIqAssetSymbol(item.name) : '';
+    const tickerCandidate =
+      typeof item.ticker === 'string' && item.ticker.trim() ? cleanIqAssetSymbol(item.ticker) : '';
+    const cleanName =
+      (idCandidate && isOtcSymbol(idCandidate) ? idCandidate : '') ||
+      (nameCandidate && isOtcSymbol(nameCandidate) ? nameCandidate : '') ||
+      (tickerCandidate && isOtcSymbol(tickerCandidate) ? tickerCandidate : '') ||
+      tickerCandidate ||
+      idCandidate ||
+      nameCandidate;
     const numericId = Number(item.active_id);
     if (!cleanName || Number.isNaN(numericId) || numericId <= 0) continue;
 
@@ -1108,7 +1121,7 @@ export class IqReadOnlySession {
         score,
       });
     }
-    return sortCatalogAssets(list);
+    return mergeOtcCatalogWithUniverse(list);
   }
 
   private isAssetOpenInCatalog(symbol: string, nowSec: number): boolean | null {
@@ -1820,12 +1833,12 @@ export class IqReadOnlySession {
         return;
       }
 
-      const evalRes = evaluateQuadCodeScript(slot.scriptCode, candles, {
+      const evalRes = evaluateStrategyScript(slot.scriptCode, candles, {
         closedBarCount: closedCount,
       });
       slot.lastEvaluatedSignature = closedSig;
       if (!evalRes.ok) {
-        slot.error = evalRes.error || 'Erro ao executar script QuadCode.';
+        slot.error = evalRes.error || 'Erro ao executar script JavaScript.';
         return;
       }
 
@@ -2342,7 +2355,7 @@ export class IqReadOnlySession {
         };
 
         if (slot.strategy === 'quadcode_script' && slot.scriptCode && slot.candles.length > 0) {
-          const evalRes = evaluateQuadCodeScript(slot.scriptCode, slot.candles);
+          const evalRes = evaluateStrategyScript(slot.scriptCode, slot.candles);
           if (evalRes.ok) {
             slot.plots = slicePlots(evalRes.plots, CHART_WINDOW_BARS);
             slot.shapes = sliceShapesToWindow(
@@ -2354,7 +2367,7 @@ export class IqReadOnlySession {
             slot.lastPattern = evalRes.summary.latestPattern;
             slot.scriptName = evalRes.shortName || evalRes.instrumentName || slot.scriptName;
           } else {
-            slot.error = evalRes.error || 'Erro ao interpretar script QuadCode.';
+            slot.error = evalRes.error || 'Erro ao interpretar script JavaScript.';
           }
         } else if (slot.strategy === 'sma100_macd_rsi' && slot.candles.length > 0) {
           const smaEval = evaluateSma100MacdRsiStrategy(slot.candles);

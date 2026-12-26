@@ -1,23 +1,32 @@
 """
-IQ Signal Monitor — Backend de Produção (Python Puro + Flask + iqoptionapi==7.1.1)
-===================================================================================
+IQ Signal Monitor — Backend de Produção Corrigido v2 (Python Puro + Flask + iqoptionapi==7.1.1)
+================================================================================================
 Projetado para execução direta no Android via Termux (aarch64, Python 3.14)
 exposto via Cloudflare Tunnel (`cloudflared tunnel --url http://localhost:8000`).
 
-Características principais:
-- Zero FastAPI/Pydantic/NumPy/Pandas ou extensões compiladas em C++/Rust.
-- Compressão HTTP gzip nativa (>= 1024 bytes) para respostas JSON no túnel.
-- Estado global em memória protegido por `threading.Lock()` (`state_lock`):
-  rotas GET (`/api/status`, `/api/candles`, `/api/signals`, `/api/assets`,
-  `/api/account/balance`) respondem instantaneamente sem bloquear na IQ Option.
-- Multi-ativo real (até 20 ativos simultâneos):
-  INITIAL_CANDLES = 350, STATUS_CANDLES = 310, pausa de 0.15s entre streams,
-  atualização a cada 2s via `get_realtime_candles` e isolamento em `asset_errors`.
-- Compatível com `iqoptionapi==7.1.1`:
-  proteção `hasattr(api, "set_max_reconnect")` e `update_ACTIVES_OPCODE()` em
-  thread daemon em background após `/api/connect`.
-- Segurança de conta: `/api/connect` inicia SEMPRE em `PRACTICE`; troca para
-  `REAL` apenas via chamada explícita a `POST /api/account/mode`.
+Correções aplicadas para eliminar perda de operações:
+1. Relógio blindado contra congelamento do `timesync` da IQ Option:
+   - Na `iqoptionapi==7.1.1`, `timesync.server_timestamp` pode congelar 20s–40s em redes móveis.
+   - Agora `_get_broker_now_sec()` só aceita `server_timestamp` se estiver avançando e dentro de
+     ±3.0s do UTC local, eliminando falsos erros de "Vela ainda aberta (faltam 33.4s)" e
+     "Sinal atrasado (+27.4s)".
+2. Fim do travamento de 10s no fallback Digital e da "Fila de ordens ocupada":
+   - `subscribe_strike_list` e `buy_digital` agora têm timeouts curtos e independentes (1.5s / 3.5s),
+     usando `place_digital_option` com loop limitado (evita spin-loop infinito de CPU no Termux).
+   - `unsubscribe_strike_list` roda em thread daemon para nunca segurar `iq_action_lock`.
+   - Cache de cooldown automático (3 min) por `(ativo, mercado)` quando a corretora responde
+     `active is suspended` / `not available` / sem strike list (ex.: `XRPUSD`), respondendo em
+     <1ms sem bloquear os demais pares na fila.
+3. Separação correta dos buckets `turbo` (1m–5m) e `binary` (>5m) no cache `init_v2`:
+   - Evita tentar abrir opção Turbo M1 em ativos que só estão abertos em Binária longa (15m+).
+4. Janela de entrada calibrada para Termux + Cloudflare Tunnel + multi-ativo:
+   - Loop de leitura das velas reduzido para `0.5s` (`MONITOR_INTERVAL_SEC = 0.5`) com
+     auto-recuperação silenciosa caso o WebSocket da IQ Option pare de atualizar algum par.
+   - Tolerância ajustada: `MAX_EARLY_WAIT_SEC = 4.0s`, `MAX_ENTRY_DELAY_M1_SEC = 12.0s`
+     (ainda muito abaixo da virada de 30s da IQ Option) e reconciliação segura caso o frontend
+     envie o timestamp da vela aberta com o preço exato da última vela fechada.
+5. Proteção extra contra ID de ordem repetido em timeout e correção de registros presos em
+   "Aguardando" na resolução de resultados.
 """
 
 from __future__ import annotations
@@ -52,20 +61,49 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Constantes de Arquitetura
+# Constantes de Arquitetura, Timeouts e Proteções de Timing
 # ---------------------------------------------------------------------------
 SERVICE_NAME = "IQ Signal Monitor Backend"
-MAX_ASSETS = 20
+MAX_ASSETS = 40
 INITIAL_CANDLES = 350
 STATUS_CANDLES = 310
 MAX_SIGNALS = 100
+
 STREAM_INIT_DELAY_SEC = 0.15
-MONITOR_INTERVAL_SEC = 2.0
+MONITOR_INTERVAL_SEC = 0.5
 BALANCE_SYNC_INTERVAL_SEC = 10.0
-ORDER_ATTEMPT_TIMEOUT_SEC = 10.0
-ORDER_LOCK_TIMEOUT_SEC = 20.0
-OPEN_CACHE_TTL_SEC = 300.0
+OPEN_CACHE_TTL_SEC = 180.0
+OPEN_CACHE_SYNC_INTERVAL_SEC = 150.0
+STREAM_STALE_SEC = 45.0
+STREAM_RECOVERY_COOLDOWN_SEC = 30.0
+
+ORDER_ATTEMPT_TIMEOUT_SEC = 4.0
+ORDER_LOCK_TIMEOUT_SEC = 15.0
+STRIKE_SUBSCRIBE_TIMEOUT_SEC = 1.5
+STRIKE_LIST_WAIT_SEC = 1.2
+DIGITAL_BUY_TIMEOUT_SEC = 3.5
+UNAVAILABLE_COOLDOWN_SEC = 180.0
+TELEGRAM_SEND_TIMEOUT_SEC = 4.5
+
+MAX_TIMESYNC_DRIFT_SEC = 3.0
+TIMESYNC_STALE_FREEZE_SEC = 2.5
+MAX_EARLY_WAIT_SEC = 4.0
+MAX_ENTRY_DELAY_M1_SEC = 12.0
 GZIP_MIN_BYTES = 1024
+
+UNAVAILABLE_ERROR_MARKERS = (
+    "suspended",
+    "not available",
+    "cannot purchase",
+    "closed",
+    "fechado",
+    "indispon",
+    "nao disponivel",
+    "não disponível",
+    "opcode ausente",
+    "sem strike list",
+    "instrument_id",
+)
 
 DEFAULT_FALLBACK_ASSETS = [
     "EURUSD-OTC",
@@ -77,16 +115,47 @@ DEFAULT_FALLBACK_ASSETS = [
     "EURGBP-OTC",
     "USDCHF-OTC",
     "NZDUSD-OTC",
-    "EURUSD",
-    "GBPUSD",
-    "USDJPY",
-    "EURJPY",
-    "GBPJPY",
-    "AUDUSD",
-    "USDCAD",
-    "BTCUSD",
-    "ETHUSD",
-    "XAUUSD",
+    "AUDUSD-OTC",
+    "USDCAD-OTC",
+    "AUDJPY-OTC",
+    "EURAUD-OTC",
+    "GBPCAD-OTC",
+    "EURCAD-OTC",
+    "EURNZD-OTC",
+    "GBPAUD-OTC",
+    "GBPCHF-OTC",
+    "CHFJPY-OTC",
+    "CADCHF-OTC",
+    "CADJPY-OTC",
+    "AUDCHF-OTC",
+    "EURCHF-OTC",
+    "NZDJPY-OTC",
+    "AUDNZD-OTC",
+    "GBPNZD-OTC",
+    "USDMXN-OTC",
+    "USDZAR-OTC",
+    "APPLE-OTC",
+    "TESLA-OTC",
+    "AMAZON-OTC",
+    "GOOGLE-OTC",
+    "META-OTC",
+    "NVIDIA-OTC",
+    "MSFT-OTC",
+    "NFLX-OTC",
+    "AMD-OTC",
+    "INTEL-OTC",
+    "NIKE-OTC",
+    "XAUUSD-OTC",
+    "XAGUSD-OTC",
+    "BTCUSD-OTC",
+    "ETHUSD-OTC",
+    "SOLUSD-OTC",
+    "XRPUSD-OTC",
+    "LTCUSD-OTC",
+    "DOGEUSD-OTC",
+    "US100-OTC",
+    "US500-OTC",
+    "US30-OTC",
 ]
 
 app = Flask(__name__)
@@ -189,8 +258,15 @@ def compress_json_response(response: Response) -> Response:
 # ---------------------------------------------------------------------------
 state_lock = threading.Lock()
 iq_action_lock = threading.Lock()
+timesync_lock = threading.Lock()
 stop_event = threading.Event()
 monitor_thread: Optional[threading.Thread] = None
+
+# Rastreador para detectar congelamento de `timesync.server_timestamp`
+timesync_tracker: dict[str, float] = {
+    "last_srv_ts": 0.0,
+    "last_change_local": 0.0,
+}
 
 state: dict[str, Any] = {
     "session_id": "",
@@ -218,12 +294,14 @@ state: dict[str, Any] = {
     "telegram_token": "",
     "telegram_chat_id": "",
     "available_assets": list(DEFAULT_FALLBACK_ASSETS),
-    "candles_buffer": {},       # dict[asset, list[candle_dict]] (até 350 velas por ativo)
-    "last_candle_by_asset": {}, # dict[asset, candle_dict]
-    "asset_errors": {},         # dict[asset, str]
-    "last_signal_bar": {},      # dict[asset, int] (evita duplicar sinal na mesma vela)
-    "executed_trade_keys": set(),  # set[tuple[asset, tf, entry_candle_to, direction]]
-    "signals": [],              # últimos 100 sinais/ordens
+    "candles_buffer": {},           # dict[asset, list[candle_dict]] (até 350 velas por ativo)
+    "last_candle_by_asset": {},     # dict[asset, candle_dict]
+    "asset_errors": {},             # dict[asset, str]
+    "last_signal_bar": {},          # dict[asset, int]
+    "executed_trade_keys": set(),   # set[tuple[asset, tf, entry_candle_to, direction]]
+    "signals": [],                  # últimos 100 sinais/ordens
+    "market_cooldowns": {},         # dict[tuple[base_asset, market_type], tuple[until_ts, reason]]
+    "open_cache_refreshing": False,
     "open_instruments_cache": {
         "updated_at": 0.0,
         "turbo": {},
@@ -235,7 +313,7 @@ state: dict[str, Any] = {
 
 
 # ---------------------------------------------------------------------------
-# Utilitários Puros (Velas, Indicadores em Python Puro e Telegram HTML)
+# Utilitários Puros (Relógio Blindado, Cooldown, Velas, Indicadores, Telegram)
 # ---------------------------------------------------------------------------
 def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
@@ -265,6 +343,124 @@ def _normalize_unix_sec(ts_val: Any) -> int:
     if raw > 10_000_000_000:          # milissegundos
         return raw // 1_000
     return raw
+
+
+def _get_broker_now_sec(api: Any) -> float:
+    """
+    Retorna o timestamp atual sincronizado com a IQ Option, protegido contra
+    congelamento do `timesync.server_timestamp` (muito comum em redes móveis/Termux).
+    Só utiliza `server_timestamp` quando está avançando e dentro de ±3.0s do UTC local.
+    """
+    local_now = time.time()
+    try:
+        inner = getattr(api, "api", None)
+        timesync = getattr(inner, "timesync", None) if inner is not None else None
+        srv_ts = _safe_float(getattr(timesync, "server_timestamp", 0.0), 0.0)
+        if srv_ts > 1_000_000_000_000:  # caso venha em ms
+            srv_ts /= 1000.0
+        if srv_ts > 1_000_000_000 and abs(srv_ts - local_now) <= MAX_TIMESYNC_DRIFT_SEC:
+            with timesync_lock:
+                prev_srv = timesync_tracker["last_srv_ts"]
+                if abs(srv_ts - prev_srv) >= 0.05:
+                    timesync_tracker["last_srv_ts"] = srv_ts
+                    timesync_tracker["last_change_local"] = local_now
+                    return srv_ts
+                # Se parou de avançar por mais de 2.5s, está congelado -> usa UTC local
+                if (local_now - timesync_tracker["last_change_local"]) <= TIMESYNC_STALE_FREEZE_SEC:
+                    return srv_ts
+    except Exception:
+        pass
+    return local_now
+
+
+def _max_entry_delay_for_tf(timeframe_sec: int) -> float:
+    """
+    Janela máxima permitida após o fechamento da vela.
+    Em M1 permite até 12s (ainda muito abaixo da virada de 30s da IQ Option),
+    absorvendo latência de Termux + Cloudflare Tunnel + múltiplos sinais simultâneos.
+    """
+    tf = max(60, int(timeframe_sec or 60))
+    if tf <= 60:
+        return MAX_ENTRY_DELAY_M1_SEC
+    return min(20.0, max(MAX_ENTRY_DELAY_M1_SEC, tf * 0.08))
+
+
+def _compute_iq_expiration_ts(
+    exec_ts: float, expiration_min: int, market_type: str = "binary"
+) -> int:
+    """
+    Calcula o timestamp exato de vencimento na IQ Option aplicando a regra dos 30 segundos:
+    - Se faltam > 30s para o próximo fechamento cheio, vence no próximo slot;
+    - Se faltam <= 30s, a corretora pula automaticamente para o slot seguinte.
+    """
+    dur = max(1, int(expiration_min or 1))
+    now_sec = float(exec_ts)
+    mkt = str(market_type or "binary").strip().lower()
+
+    if mkt == "digital" and dur in (1, 5, 15):
+        slot_sec = dur * 60
+        next_slot = ((int(now_sec) // slot_sec) + 1) * slot_sec
+        return int(next_slot + slot_sec if (next_slot - now_sec) <= 30.0 else next_slot)
+
+    next_min = ((int(now_sec) // 60) + 1) * 60
+    first_valid_min = next_min + 60 if (next_min - now_sec) <= 30.0 else next_min
+    return int(first_valid_min + (dur - 1) * 60)
+
+
+def _strip_op_suffix(symbol: str) -> str:
+    clean = str(symbol or "").strip().upper()
+    if clean.endswith("-OP"):
+        return clean[:-3]
+    if clean.endswith("-OPT"):
+        return clean[:-4]
+    return clean
+
+
+def _is_unavailable_error_text(err_text: str) -> bool:
+    low = str(err_text or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in UNAVAILABLE_ERROR_MARKERS)
+
+
+def _get_market_cooldown(asset_sym: str, market_type: str) -> tuple[bool, str]:
+    """Verifica se `(ativo, mercado)` está em cooldown temporário por suspensão/fechamento."""
+    key = (_strip_op_suffix(asset_sym), str(market_type or "binary").strip().lower())
+    now_ts = time.time()
+    with state_lock:
+        cooldowns = state.get("market_cooldowns")
+        if not isinstance(cooldowns, dict):
+            return False, ""
+        entry = cooldowns.get(key)
+        if not entry:
+            return False, ""
+        until_ts, reason = entry
+        if now_ts < float(until_ts):
+            rem = max(1, int(float(until_ts) - now_ts))
+            return True, f"{reason} (pausa {rem}s p/ não travar fila)"
+        cooldowns.pop(key, None)
+    return False, ""
+
+
+def _set_market_cooldown(
+    asset_sym: str,
+    market_type: str,
+    reason: str,
+    duration_sec: float = UNAVAILABLE_COOLDOWN_SEC,
+) -> None:
+    key = (_strip_op_suffix(asset_sym), str(market_type or "binary").strip().lower())
+    clean_reason = str(reason or "ativo suspenso/fechado na corretora").strip()[:160]
+    with state_lock:
+        cooldowns = state.setdefault("market_cooldowns", {})
+        cooldowns[key] = (time.time() + max(15.0, float(duration_sec)), clean_reason)
+
+
+def _clear_market_cooldown(asset_sym: str, market_type: str) -> None:
+    key = (_strip_op_suffix(asset_sym), str(market_type or "binary").strip().lower())
+    with state_lock:
+        cooldowns = state.get("market_cooldowns")
+        if isinstance(cooldowns, dict):
+            cooldowns.pop(key, None)
 
 
 def normalize_candle(raw: Any, timeframe_sec: int = 60) -> Optional[dict[str, Any]]:
@@ -547,7 +743,12 @@ def extract_chats_from_updates(updates_result: list[Any]) -> list[dict[str, str]
     return chats
 
 
-def send_telegram_html(token: str, chat_id: str, html_text: str) -> tuple[bool, str]:
+def send_telegram_html(
+    token: str,
+    chat_id: str,
+    html_text: str,
+    timeout_sec: float = TELEGRAM_SEND_TIMEOUT_SEC,
+) -> tuple[bool, str]:
     clean_token = (token or "").strip()
     clean_chat = (chat_id or "").strip()
     if not clean_token or not clean_chat:
@@ -563,7 +764,7 @@ def send_telegram_html(token: str, chat_id: str, html_text: str) -> tuple[bool, 
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
-            timeout=10,
+            timeout=max(2.0, float(timeout_sec)),
         )
         payload = resp.json() if resp.content else {}
         if resp.ok and isinstance(payload, dict) and payload.get("ok"):
@@ -579,16 +780,38 @@ def send_telegram_html(token: str, chat_id: str, html_text: str) -> tuple[bool, 
 
 
 # ---------------------------------------------------------------------------
-# Background Threads: Opcodes Assíncronos, Resolução de Ordens e monitor_loop
+# Background Threads: Opcodes, Cache de Ativos Abertos e Resolução de Ordens
 # ---------------------------------------------------------------------------
+def _trigger_open_cache_refresh_async(api: Any, expected_session_id: str, force: bool = False) -> None:
+    """Dispara renovação do cache `init_v2` em thread daemon sem bloquear o loop de 0.5s."""
+    with state_lock:
+        if state["session_id"] != expected_session_id or state["open_cache_refreshing"]:
+            return
+        cache = state.get("open_instruments_cache") or {}
+        if not force and (time.time() - float(cache.get("updated_at") or 0.0)) < OPEN_CACHE_SYNC_INTERVAL_SEC:
+            return
+        state["open_cache_refreshing"] = True
+
+    def _worker() -> None:
+        try:
+            _refresh_open_instruments_cache(api, force=True)
+        except Exception:
+            pass
+        finally:
+            with state_lock:
+                state["open_cache_refreshing"] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _update_actives_opcode_daemon(api: Any, expected_session_id: str) -> None:
     """
     `api.update_ACTIVES_OPCODE()` leva ~15-20s na `iqoptionapi==7.1.1`.
     Roda em thread daemon logo após `/api/connect` para nunca travar o login,
-    e também aquece o mapa de ativos abertos de Opções (turbo/binary/digital)
-    para evitar colisão com IDs suspensos ou de Forex/CFD (ex.: `GBPNZD` vs `GBPNZD-op`).
+    e também aquece o mapa de ativos abertos de Opções (turbo/binary) inclusive OTC.
     """
     try:
+        _refresh_open_instruments_cache(api, force=True)
         if hasattr(api, "update_ACTIVES_OPCODE"):
             api.update_ACTIVES_OPCODE()
         updated_assets = read_actives_opcodes()
@@ -629,7 +852,6 @@ def _extract_socket_option_closed(
     """
     Lê resultado exato direto de `api.api.socket_option_closed[oid]` (quando disponível)
     sem travar em loops infinitos da `iqoptionapi==7.1.1`.
-    Trata corretamente micro-unidades (`amount = sum * 1_000_000`) da IQ Option.
     Retorna `(outcome, net_pnl, exit_price)` ou `None`.
     """
     inner = getattr(api, "api", None)
@@ -647,7 +869,6 @@ def _extract_socket_option_closed(
         return None
 
     fallback_stake = max(1.0, round(abs(_safe_float(amount, 2.0)), 2))
-    # Na IQ Option, `sum` vem em dólares (ex.: 200.0) enquanto `amount` vem em micro-unidades (200000000)
     raw_sum = msg.get("sum")
     if raw_sum is not None and _safe_float(raw_sum, 0.0) > 0:
         stake = _normalize_iq_money(_safe_float(raw_sum, fallback_stake), fallback_stake)
@@ -707,7 +928,15 @@ def _resolve_signal_outcome_daemon(
     expiration_min: int,
     timeframe_sec: int,
     entry_candle_to: int,
+    target_exp_ts: Optional[int] = None,
+    count_in_scoreboard: bool = True,
+    notify_telegram: bool = True,
 ) -> None:
+    """
+    Aguarda o vencimento real da operação/sinal (`target_exp_ts`), consulta o resultado
+    oficial da corretora (com P&L exato) e atualiza o placar e o Telegram.
+    Garante fallback robusto via `get_candles` para nenhum registro ficar preso em PENDING.
+    """
     try:
         outcome: Optional[str] = None
         pnl: Optional[float] = None
@@ -716,21 +945,25 @@ def _resolve_signal_outcome_daemon(
         with state_lock:
             api = state["api"] if state["session_id"] == expected_session_id else None
 
-        target_to = entry_candle_to + max(60, expiration_min * 60)
+        target_to = (
+            int(target_exp_ts)
+            if target_exp_ts and int(target_exp_ts) > 0
+            else entry_candle_to + max(60, expiration_min * 60)
+        )
 
         if order_id and api is not None:
             oid_param: Any = int(str(order_id)) if str(order_id).isdigit() else order_id
-            # Aguarda chegar perto do vencimento antes de consultar a corretora (zero spam no WebSocket)
-            pre_wait = max(0.0, (target_to - 2) - time.time())
+            now_broker = _get_broker_now_sec(api)
+            pre_wait = max(0.0, (target_to - 2.0) - now_broker)
             if pre_wait > 0:
-                time.sleep(min(pre_wait, float(expiration_min * 60)))
+                time.sleep(min(pre_wait, float((expiration_min + 2) * 60)))
 
             with state_lock:
                 if not state["connected"] or state["session_id"] != expected_session_id:
                     return
 
             if market_type == "digital":
-                deadline = time.time() + 35.0
+                deadline = max(time.time() + 30.0, target_to + 40.0)
                 while time.time() < deadline:
                     with state_lock:
                         if not state["connected"] or state["session_id"] != expected_session_id:
@@ -746,10 +979,10 @@ def _resolve_signal_outcome_daemon(
                                 pnl = profit
                                 outcome = "WIN" if profit > 0 else "LOSS" if profit < 0 else "TIE"
                                 break
-                    time.sleep(2.0)
+                    time.sleep(1.5)
             else:
-                # 1. Verifica primeiro socket_option_closed (sem risco de bloqueio infinito)
-                deadline = time.time() + 32.0
+                # 1. Lê primeiro `socket_option_closed` até `target_to + 38s`
+                deadline = max(time.time() + 30.0, target_to + 38.0)
                 has_socket_map = isinstance(
                     getattr(getattr(api, "api", None), "socket_option_closed", None), dict
                 )
@@ -764,9 +997,9 @@ def _resolve_signal_outcome_daemon(
                             break
                         time.sleep(1.0)
 
-                # 2. Fallback seguro via check_win_v4 / check_win_v3 com timeout rígido
+                # 2. Fallback seguro via `check_win_v4` / `check_win_v3` com timeout rígido
                 if pnl is None and hasattr(api, "check_win_v4"):
-                    rem = max(5.0, deadline - time.time())
+                    rem = max(6.0, min(16.0, deadline - time.time()))
                     ok_v4, res_v4, err_v4 = _call_with_timeout(
                         lambda: api.check_win_v4(oid_param), rem
                     )
@@ -786,22 +1019,23 @@ def _resolve_signal_outcome_daemon(
 
                 if pnl is None and hasattr(api, "check_win_v3"):
                     ok_v3, raw_v3, err_v3 = _call_with_timeout(
-                        lambda: api.check_win_v3(oid_param), 6.0
+                        lambda: api.check_win_v3(oid_param), 5.0
                     )
                     if ok_v3 and err_v3 is None and raw_v3 is not None:
                         profit = round(_normalize_iq_money(float(raw_v3), amount), 2)
                         pnl = profit
                         outcome = "WIN" if profit > 0 else "LOSS" if profit < 0 else "TIE"
 
-        # Se for Somente Sinal OU se check_win da corretora não retornou, aguarda a vela FECHADA real
+        # Somente Sinal OU fallback via candle fechado (evita registros travados em Aguardando)
         if outcome is None:
-            wait_sec = max(0.0, (target_to + 2) - time.time())
+            now_broker = _get_broker_now_sec(api) if api is not None else time.time()
+            wait_sec = max(0.0, (target_to + 1.5) - now_broker)
             if wait_sec > 0:
-                time.sleep(wait_sec)
+                time.sleep(min(wait_sec, float((expiration_min + 2) * 60)))
 
             closed_bar: Optional[dict[str, Any]] = None
-            poll_deadline = time.time() + 20.0
-            fetched_direct = False
+            poll_deadline = time.time() + 30.0
+            direct_fetch_count = 0
 
             while time.time() < poll_deadline:
                 with state_lock:
@@ -809,8 +1043,7 @@ def _resolve_signal_outcome_daemon(
                         return
                     buf = list(state["candles_buffer"].get(asset) or [])
 
-                now_check = time.time()
-                # Procura a vela cujo `to` corresponde ao vencimento e já fechou completamente
+                now_check = _get_broker_now_sec(api) if api is not None else time.time()
                 exact_bar = None
                 for bar in buf:
                     b_to = int(bar.get("to") or 0)
@@ -824,21 +1057,27 @@ def _resolve_signal_outcome_daemon(
                             exact_bar = bar
                             break
 
-                # Confirma que existe vela posterior no buffer OU passaram >= 3s do fechamento
                 has_newer = any(int(b.get("to") or 0) > target_to for b in buf)
                 if exact_bar is not None and (has_newer or now_check >= int(exact_bar["to"]) + 3):
                     closed_bar = exact_bar
                     break
 
-                # Se após 6s a vela fechada ainda não apareceu no buffer, busca 4 velas direto na corretora
-                if not fetched_direct and api is not None and (poll_deadline - time.time()) <= 14.0:
-                    fetched_direct = True
+                remaining_poll = poll_deadline - time.time()
+                if (
+                    api is not None
+                    and direct_fetch_count < 2
+                    and (
+                        (direct_fetch_count == 0 and remaining_poll <= 22.0)
+                        or (direct_fetch_count == 1 and remaining_poll <= 10.0)
+                    )
+                ):
+                    direct_fetch_count += 1
                     iq_sym = resolve_iq_asset_symbol(api, asset)
                     ok_gc, raw_gc, err_gc = _call_with_timeout(
-                        lambda s=iq_sym: api.get_candles(s, timeframe_sec, 4, time.time()), 3.5
+                        lambda s=iq_sym: api.get_candles(s, timeframe_sec, 6, time.time()), 4.0
                     )
                     if ok_gc and err_gc is None and isinstance(raw_gc, list) and raw_gc:
-                        merged_gc = merge_candle_buffers([], raw_gc, timeframe_sec, 10)
+                        merged_gc = merge_candle_buffers([], raw_gc, timeframe_sec, 12)
                         for bar in merged_gc:
                             b_to = int(bar.get("to") or 0)
                             if b_to >= target_to and time.time() >= b_to + 1:
@@ -849,11 +1088,19 @@ def _resolve_signal_outcome_daemon(
 
                 time.sleep(1.0)
 
+            # Último recurso caso nenhuma vela exata tenha chegado: usa a vela mais recente >= target_to
+            if closed_bar is None:
+                with state_lock:
+                    buf_final = list(state["candles_buffer"].get(asset) or [])
+                for bar in reversed(buf_final):
+                    if int(bar.get("to") or 0) >= target_to:
+                        closed_bar = bar
+                        break
+
             if closed_bar is not None:
                 exit_price = float(closed_bar["close"])
                 outcome = evaluate_outcome(direction, entry_price, exit_price)
 
-        # Nunca gera EMPATE falso se a sessão caiu ou não foi possível confirmar fechamento
         if outcome is None:
             return
 
@@ -873,12 +1120,13 @@ def _resolve_signal_outcome_daemon(
         with state_lock:
             if state["session_id"] != expected_session_id:
                 return
-            if outcome == "WIN":
-                state["wins"] = int(state["wins"]) + 1
-            elif outcome == "LOSS":
-                state["losses"] = int(state["losses"]) + 1
-            else:
-                state["ties"] = int(state["ties"]) + 1
+            if count_in_scoreboard:
+                if outcome == "WIN":
+                    state["wins"] = int(state["wins"]) + 1
+                elif outcome == "LOSS":
+                    state["losses"] = int(state["losses"]) + 1
+                else:
+                    state["ties"] = int(state["ties"]) + 1
 
             if pnl is not None:
                 state["session_pnl"] = round(float(state["session_pnl"]) + pnl, 2)
@@ -892,7 +1140,7 @@ def _resolve_signal_outcome_daemon(
                     sig["exit_price"] = exit_price
                     break
 
-            if state["auto_trade"] and state["monitoring"]:
+            if state["auto_trade"] and state["monitoring"] and pnl is not None:
                 hit = _check_risk_limit_locked()
                 if hit:
                     state["monitoring"] = False
@@ -907,7 +1155,7 @@ def _resolve_signal_outcome_daemon(
             losses_now = int(state["losses"])
             pnl_now = float(state["session_pnl"])
 
-        if tg_token and tg_chat:
+        if notify_telegram and tg_token and tg_chat:
             badge = "✅ WIN" if outcome == "WIN" else "❌ LOSS" if outcome == "LOSS" else "⚪ EMPATE"
             msg_lines = [
                 f"<b>{badge} — {html.escape(asset)} ({html.escape(direction)})</b>",
@@ -955,11 +1203,8 @@ def _is_valid_order_id(oid: Any) -> bool:
 
 def _call_with_timeout(fn: Any, timeout_sec: float) -> tuple[bool, Any, Optional[Exception]]:
     """
-    Executa chamadas síncronas da `iqoptionapi==7.1.1` em thread daemon com timeout rígido.
-    Impede travamentos infinitos internos da biblioteca (`while buy_order_id is None: pass`
-    ou `while digital_option_placed_id is None: pass`) quando um ativo (ex.: cripto/CFD)
-    não aceita opções Binárias ou Digitais no momento.
-    Retorna `(completed, value, exception)`.
+    Executa chamadas síncronas da `iqoptionapi==7.1.1` em thread daemon com timeout rígido,
+    impedindo travamentos infinitos internos da biblioteca.
     """
     done = threading.Event()
     box: dict[str, Any] = {"val": None, "err": None}
@@ -982,8 +1227,14 @@ def _call_with_timeout(fn: Any, timeout_sec: float) -> tuple[bool, Any, Optional
 def _ensure_iq_session_ready(api: Any, account_mode: str) -> tuple[bool, str]:
     """Garante que o WebSocket da IQ Option está ativo e sincronizado na conta correta."""
     try:
+        # Caminho rápido em memória: se o WebSocket já está marcado como vivo, retorna em 0ms
+        inner = getattr(api, "api", None)
+        ws_alive = getattr(inner, "websocket_alive", None) if inner is not None else None
+        if ws_alive is True:
+            return True, ""
+
         if hasattr(api, "check_connect"):
-            ok_chk, is_conn, err_chk = _call_with_timeout(api.check_connect, 2.5)
+            ok_chk, is_conn, err_chk = _call_with_timeout(api.check_connect, 2.0)
             if not ok_chk:
                 return False, "Tempo limite ao verificar conexão com a IQ Option."
             if err_chk is not None:
@@ -999,17 +1250,10 @@ def _ensure_iq_session_ready(api: Any, account_mode: str) -> tuple[bool, str]:
                     reason = res[1] if isinstance(res, tuple) and len(res) >= 2 else "Sessão desconectada."
                     return False, f"Falha ao reconectar na IQ Option: {reason}"
                 if hasattr(api, "change_balance"):
-                    _call_with_timeout(lambda: api.change_balance(account_mode), 2.5)
+                    _call_with_timeout(lambda: api.change_balance(account_mode), 2.0)
         return True, ""
     except Exception as exc:
         return False, f"Erro ao verificar conexão com IQ Option: {exc}"
-
-
-def _strip_op_suffix(symbol: str) -> str:
-    clean = str(symbol or "").strip().upper()
-    if clean.endswith("-OP"):
-        return clean[:-3]
-    return clean
 
 
 def _is_schedule_open(schedule: Any, now_ts: float) -> bool:
@@ -1060,9 +1304,8 @@ def _find_actives_key_case_insensitive(target_upper: str) -> Optional[str]:
 
 def _refresh_open_instruments_cache(api: Any, force: bool = False) -> dict[str, Any]:
     """
-    Atualiza o cache de instrumentos abertos APENAS em background (chamado uma vez após login).
-    NUNCA chama `get_digital_underlying_list_data()` nem `get_all_open_time()`, pois ambos
-    travam por 30s e lançam exceção interna na `iqoptionapi==7.1.1`, entupindo o WebSocket.
+    Atualiza o cache de instrumentos abertos (`turbo` e `binary`, normais e OTC) em background
+    via `get_all_init_v2()` e limpa cooldowns de ativos que voltaram a ficar abertos.
     """
     now_ts = time.time()
     with state_lock:
@@ -1097,7 +1340,7 @@ def _refresh_open_instruments_cache(api: Any, force: bool = False) -> dict[str, 
 
     init_fn = getattr(api, "get_all_init_v2", None)
     if callable(init_fn):
-        ok_init, init_data, err_init = _call_with_timeout(init_fn, 8.0)
+        ok_init, init_data, err_init = _call_with_timeout(init_fn, 10.0)
         if ok_init and err_init is None and isinstance(init_data, dict):
             for market_key, target_map in (("turbo", turbo_map), ("binary", binary_map)):
                 actives = (init_data.get(market_key) or {}).get("actives")
@@ -1116,24 +1359,82 @@ def _refresh_open_instruments_cache(api: Any, force: bool = False) -> dict[str, 
         for key, items in m_map.items():
             items.sort(key=lambda it: (0 if it["open"] else 1, 0 if it["upper"].endswith("-OP") else 1))
 
-    new_cache = {
-        "updated_at": now_ts,
-        "turbo": turbo_map,
-        "binary": binary_map,
-        "digital": {},
-    }
+    if turbo_map or binary_map:
+        new_cache = {
+            "updated_at": now_ts,
+            "turbo": turbo_map,
+            "binary": binary_map,
+            "digital": {},
+        }
+        with state_lock:
+            state["open_instruments_cache"] = new_cache
+            # Se algum ativo voltou a ficar aberto em Turbo, libera eventual cooldown antigo de binary
+            cooldowns = state.get("market_cooldowns")
+            if isinstance(cooldowns, dict):
+                for base_k, entries in turbo_map.items():
+                    if any(bool(e.get("open")) for e in entries):
+                        cooldowns.pop((_strip_op_suffix(base_k), "binary"), None)
+        return new_cache
+
     with state_lock:
-        state["open_instruments_cache"] = new_cache
-    return new_cache
+        return state.get("open_instruments_cache") or {}
+
+
+def _get_cached_binary_open_status(iq_symbol: str, expiration_min: int) -> tuple[Optional[bool], str]:
+    """
+    Consulta o cache `init_v2` respeitando estritamente o bucket da expiração:
+    - Expiração <= 5m: verifica `turbo` primeiro (não aceita `binary` 15m+ como substituto!).
+    - Expiração > 5m: verifica `binary` primeiro.
+    Retorna `(True, "")`, `(False, motivo)` ou `(None, "")` se desconhecido.
+    """
+    with state_lock:
+        cache = state.get("open_instruments_cache") or {}
+
+    updated_at = float(cache.get("updated_at") or 0.0)
+    if updated_at <= 0 or (time.time() - updated_at) > (OPEN_CACHE_TTL_SEC * 2.0):
+        return None, ""
+
+    upper_sym = str(iq_symbol or "").strip().upper()
+    base_sym = _strip_op_suffix(upper_sym)
+    primary_bucket = "turbo" if expiration_min <= 5 else "binary"
+    secondary_bucket = "binary" if primary_bucket == "turbo" else "turbo"
+
+    # 1. Verifica estritamente o bucket compatível com a expiração
+    primary_entries: list[dict[str, Any]] = []
+    bucket_p = cache.get(primary_bucket) or {}
+    for lookup in (upper_sym, base_sym):
+        entries = bucket_p.get(lookup) or []
+        if entries:
+            primary_entries.extend(entries)
+
+    if primary_entries:
+        if any(bool(it.get("open")) for it in primary_entries):
+            return True, ""
+        label = "Turbo (1m-5m)" if primary_bucket == "turbo" else "Binárias (>5m)"
+        return False, f"{base_sym}: suspenso/fechado em {label} neste horário"
+
+    # 2. Só olha o bucket secundário se o ativo nem existir no bucket primário
+    secondary_entries: list[dict[str, Any]] = []
+    bucket_s = cache.get(secondary_bucket) or {}
+    for lookup in (upper_sym, base_sym):
+        entries = bucket_s.get(lookup) or []
+        if entries:
+            secondary_entries.extend(entries)
+
+    if secondary_entries:
+        if any(bool(it.get("open")) for it in secondary_entries):
+            return True, ""
+        return False, f"{base_sym}: suspenso/fechado em Binárias/Turbo neste horário"
+
+    return None, ""
 
 
 def _resolve_binary_candidates(
     api: Any, iq_symbol: str, expiration_min: int
 ) -> list[str]:
     """
-    Resolução instantânea (0ms, 100% em memória, ZERO chamadas extras no WebSocket) dos
-    símbolos candidatos em Binária/Turbo do MESMO mercado (nunca cruza OTC <-> Normal).
-    Usa o cache em memória (se já aquecido em background) + `<PAR>-op` da tabela ACTIVES.
+    Resolução instantânea (100% em memória) dos símbolos candidatos em Binária/Turbo do
+    MESMO mercado (nunca cruza OTC <-> Normal), priorizando o bucket exato da expiração.
     """
     with state_lock:
         cache = state.get("open_instruments_cache") or {}
@@ -1162,8 +1463,16 @@ def _resolve_binary_candidates(
             seen_syms.add(key_upper)
             candidates.append(sym_key)
 
-    # 1. Entradas ABERTAS já cacheadas em memória (sem bloquear o WebSocket)
-    for bucket_name in (primary_bucket, secondary_bucket):
+    # 1. Entradas ABERTAS no bucket primário; só usa secundário se primário não tiver entradas abertas
+    buckets_to_scan = [primary_bucket]
+    if not any(
+        bool(e.get("open"))
+        for lookup in (upper_sym, base_sym)
+        for e in (cache.get(primary_bucket) or {}).get(lookup) or []
+    ):
+        buckets_to_scan.append(secondary_bucket)
+
+    for bucket_name in buckets_to_scan:
         bucket = cache.get(bucket_name) or {}
         for lookup in (upper_sym, base_sym):
             for entry in bucket.get(lookup) or []:
@@ -1175,16 +1484,15 @@ def _resolve_binary_candidates(
                 if iq_constants is not None and isinstance(getattr(iq_constants, "ACTIVES", None), dict):
                     existing_base_aid = _safe_int(iq_constants.ACTIVES.get(entry_sym), 0)
                 if entry_aid > 0 and existing_base_aid > 0 and existing_base_aid != entry_aid:
-                    alias_sym = f"{base_sym}-op" if not is_otc else f"{base_sym}-opt"
+                    alias_sym = f"{base_sym}-opt" if is_otc else f"{base_sym}-op"
                     _add_candidate(alias_sym, entry_aid)
                 else:
                     _add_candidate(entry_sym, entry_aid)
 
-    # 2. Para pares não-OTC, prioriza `<PAR>-op` da tabela ACTIVES (ex.: EURUSD-op, GBPNZD-op, EURJPY-op)
-    if not is_otc:
-        op_key = _find_actives_key_case_insensitive(f"{base_sym}-OP")
-        if op_key:
-            _add_candidate(op_key)
+    # 2. Variante `<PAR>-op` da tabela ACTIVES
+    op_key = _find_actives_key_case_insensitive(f"{base_sym}-OP")
+    if op_key:
+        _add_candidate(op_key)
 
     # 3. Símbolo original informado
     _add_candidate(iq_symbol)
@@ -1194,12 +1502,11 @@ def _resolve_binary_candidates(
 
 def _resolve_digital_candidates(api: Any, iq_symbol: str) -> list[tuple[str, int]]:
     """
-    Resolução instantânea (0ms, 100% em memória, ZERO chamadas extras no WebSocket) dos
-    candidatos `(symbol, active_id)` em Digital do MESMO mercado (nunca cruza OTC <-> Normal).
+    Resolução instantânea (100% em memória) dos candidatos `(symbol, active_id)` em Digital
+    do MESMO mercado (nunca cruza OTC <-> Normal).
     """
     upper_sym = str(iq_symbol or "").strip().upper()
     base_sym = _strip_op_suffix(upper_sym)
-    is_otc = base_sym.endswith("-OTC")
 
     actives_dict = (
         getattr(iq_constants, "ACTIVES", None) if iq_constants is not None else None
@@ -1226,12 +1533,10 @@ def _resolve_digital_candidates(api: Any, iq_symbol: str) -> list[tuple[str, int
             seen_syms.add(key_up)
             candidates.append((sym_key, resolved_aid))
 
-    _add_dig(iq_symbol)
-
-    if not is_otc:
-        op_key = _find_actives_key_case_insensitive(f"{base_sym}-OP")
-        if op_key:
-            _add_dig(op_key)
+    matched_base = _find_actives_key_case_insensitive(base_sym) or base_sym
+    _add_dig(matched_base)
+    if upper_sym != base_sym:
+        _add_dig(iq_symbol)
 
     return candidates[:2]
 
@@ -1240,32 +1545,42 @@ def _try_buy_binary(
     api: Any, iq_symbol: str, amount: float, action: str, expiration_min: int
 ) -> tuple[bool, Optional[str], bool, str]:
     """
-    Tenta abrir ordem Binária/Turbo.
+    Tenta abrir ordem Binária/Turbo com proteção contra cooldown, ID duplicado e timeout curto.
     Retorna `(ok, order_id, timed_out, error_message)`.
-    REGRA DE SEGURANÇA: se ocorrer timeout após o envio à corretora, NÃO dispara um segundo
-    candidato nem fallback para Digital, evitando ordens duplicadas na conta real/practice.
+    REGRA DE SEGURANÇA: se ocorrer timeout após envio à corretora, NÃO tenta fallback
+    para evitar ordens duplicadas.
     """
     if not hasattr(api, "buy"):
         return False, None, False, "Método binary buy indisponível na biblioteca."
 
+    in_cd, cd_reason = _get_market_cooldown(iq_symbol, "binary")
+    if in_cd:
+        return False, None, False, cd_reason
+
+    is_open_cached, closed_reason = _get_cached_binary_open_status(iq_symbol, expiration_min)
+    if is_open_cached is False:
+        _set_market_cooldown(iq_symbol, "binary", closed_reason, duration_sec=90.0)
+        return False, None, False, closed_reason
+
     candidates = _resolve_binary_candidates(api, iq_symbol, expiration_min)
     errors: list[str] = []
+    inner_api = getattr(api, "api", None)
 
     for cand_sym in candidates:
+        prev_buy_oid = getattr(inner_api, "buy_order_id", None) if inner_api is not None else None
         completed, res, exc = _call_with_timeout(
             lambda sym=cand_sym: api.buy(amount, sym, action, expiration_min),
             ORDER_ATTEMPT_TIMEOUT_SEC,
         )
         if not completed:
-            # Verifica se o ID chegou no último milissegundo no WebSocket interno antes de abortar
-            inner_oid = getattr(getattr(api, "api", None), "buy_order_id", None)
-            if _is_valid_order_id(inner_oid):
+            inner_oid = getattr(inner_api, "buy_order_id", None) if inner_api is not None else None
+            if _is_valid_order_id(inner_oid) and str(inner_oid) != str(prev_buy_oid):
                 return True, str(inner_oid), False, ""
             return (
                 False,
                 None,
                 True,
-                f"{cand_sym}: corretora demorou >{ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s para confirmar (reenvio bloqueado para evitar duplicidade)",
+                f"{cand_sym}: corretora demorou >{ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s para confirmar (reenvio bloqueado)",
             )
         if exc is not None:
             if isinstance(exc, KeyError):
@@ -1277,24 +1592,25 @@ def _try_buy_binary(
         if isinstance(res, tuple) and len(res) >= 2:
             ok_buy, oid = res[0], res[1]
             if ok_buy and _is_valid_order_id(oid):
+                _clear_market_cooldown(iq_symbol, "binary")
                 return True, str(oid), False, ""
             errors.append(f"{cand_sym}: {oid or 'recusada'}")
         elif _is_valid_order_id(res):
+            _clear_market_cooldown(iq_symbol, "binary")
             return True, str(res), False, ""
         else:
             errors.append(f"{cand_sym}: resposta inválida ({res})")
 
-    return False, None, False, "; ".join(errors) if errors else "Ordem binária recusada pela corretora."
+    err_joined = "; ".join(errors) if errors else "Ordem binária recusada pela corretora."
+    if _is_unavailable_error_text(err_joined):
+        _set_market_cooldown(iq_symbol, "binary", err_joined)
+    return False, None, False, err_joined
 
 
 def _build_digital_spot_instrument_id_utc(
     active_id: int, action: str, expiration_min: int, server_ts: Optional[float] = None
 ) -> Optional[str]:
-    """
-    Monta `do{active_id}A{YYYYMMDD}D{HHMM}00T{duration}M{C|P}SPT` estritamente em UTC.
-    Corrige o bug conhecido da `iqoptionapi==7.1.1` que usa `datetime.fromtimestamp()`
-    no fuso local (ex.: BRT UTC-3 no Brasil), gerando `invalid instrument` na IQ Option.
-    """
+    """Monta `do{active_id}A{YYYYMMDD}D{HHMM}00T{duration}M{C|P}SPT` estritamente em UTC."""
     if active_id <= 0 or expiration_min not in (1, 5, 15):
         return None
     side_char = "C" if action == "call" else ("P" if action == "put" else "")
@@ -1314,40 +1630,36 @@ def _build_digital_spot_instrument_id_utc(
 def _try_buy_digital_spot_utc(
     api: Any, active_id: int, amount: float, action: str, expiration_min: int
 ) -> tuple[bool, Optional[str], bool, str]:
-    """
-    Envia Digital Spot v2 diretamente com `instrument_id` em UTC puro via
-    `api.api.place_digital_option_v2`, eliminando o erro `invalid instrument` por fuso horário.
-    Retorna `(ok, order_id, timed_out, err)`.
-    """
+    """Fallback Digital Spot v2 em UTC puro (usado apenas se `strike_list` não existir na API)."""
     inner_api = getattr(api, "api", None)
     place_v2 = getattr(inner_api, "place_digital_option_v2", None) if inner_api is not None else None
     if not callable(place_v2) or active_id <= 0:
         return False, None, False, ""
 
-    timesync = getattr(inner_api, "timesync", None)
-    server_ts = _safe_float(getattr(timesync, "server_timestamp", 0.0), 0.0)
-    inst_id = _build_digital_spot_instrument_id_utc(
-        active_id, action, expiration_min, server_ts if server_ts > 0 else None
-    )
+    server_ts = _get_broker_now_sec(api)
+    inst_id = _build_digital_spot_instrument_id_utc(active_id, action, expiration_min, server_ts)
     if not inst_id:
-        return False, None, False, ""
+        return False, None, False, f"expiração {expiration_min}m não suportada em Digital"
 
     def _run_utc_v2() -> tuple[bool, Optional[str], bool, str]:
         inner_api.digital_option_placed_id = None
         place_v2(inst_id, int(active_id), amount)
-        deadline = time.time() + ORDER_ATTEMPT_TIMEOUT_SEC
+        deadline = time.time() + DIGITAL_BUY_TIMEOUT_SEC
         while getattr(inner_api, "digital_option_placed_id", None) is None:
             if time.time() >= deadline:
-                return False, None, True, f"tempo limite ({ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s)"
+                return False, None, True, f"tempo limite ({DIGITAL_BUY_TIMEOUT_SEC:.1f}s)"
             time.sleep(0.05)
         placed = getattr(inner_api, "digital_option_placed_id", None)
         if _is_valid_order_id(placed):
             return True, str(placed), False, ""
+        if isinstance(placed, dict):
+            msg = placed.get("message") or placed.get("msg") or str(placed)
+            return False, None, False, str(msg)
         return False, None, False, str(placed or "recusada")
 
-    completed, val, exc = _call_with_timeout(_run_utc_v2, ORDER_ATTEMPT_TIMEOUT_SEC + 0.5)
+    completed, val, exc = _call_with_timeout(_run_utc_v2, DIGITAL_BUY_TIMEOUT_SEC + 0.5)
     if not completed:
-        return False, None, True, f"tempo limite ({ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s)"
+        return False, None, True, f"tempo limite ({DIGITAL_BUY_TIMEOUT_SEC:.1f}s)"
     if exc is not None:
         return False, None, False, str(exc)
     if isinstance(val, tuple) and len(val) == 4:
@@ -1355,149 +1667,220 @@ def _try_buy_digital_spot_utc(
     return False, None, False, "falha ao abrir digital UTC"
 
 
+def _unsubscribe_strike_async(api: Any, cand_sym: str, expiration_min: int) -> None:
+    """Cancela inscrição de strike list em background para nunca segurar `iq_action_lock`."""
+    if not hasattr(api, "unsubscribe_strike_list"):
+        return
+
+    def _worker() -> None:
+        try:
+            api.unsubscribe_strike_list(cand_sym, expiration_min)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _try_buy_digital_via_strike_list(
     api: Any, cand_sym: str, amount: float, action: str, expiration_min: int
-) -> tuple[bool, Optional[str], bool, str]:
+) -> tuple[bool, Optional[str], bool, str, bool]:
     """
-    Lê o `instrument_id` EXATO diretamente do strike list ao vivo da IQ Option
-    (`subscribe_strike_list` + `get_realtime_strike_list` + `buy_digital`),
-    contornando completamente o bug `invalid instrument` do `buy_digital_spot_v2` na `iqoptionapi==7.1.1`.
+    Executa Digital via strike list com timeouts curtos e independentes em cada etapa:
+    1. `subscribe_strike_list` com teto rígido de 1.5s (na `iqoptionapi==7.1.1`, ativos sem
+       Digital como certas criptos fazem `subscribe_strike_list` travar indefinidamente!).
+    2. Leitura do strike list ao vivo por até 1.2s (somente leitura).
+    3. Envio da ordem com `place_digital_option` + loop limitado de 3.5s (evita spin-loop
+       infinito de 100% CPU do `api.buy_digital` quando a corretora ignora ordem em ativo fechado).
+    Retorna `(ok, order_id, timed_out, error_message, strike_available)`.
     """
     if not (
         hasattr(api, "subscribe_strike_list")
         and hasattr(api, "get_realtime_strike_list")
         and hasattr(api, "buy_digital")
     ):
-        return False, None, False, ""
+        return False, None, False, "", False
 
-    def _run_strike_buy() -> tuple[bool, Optional[str], bool, str]:
-        subscribed = False
-        try:
-            api.subscribe_strike_list(cand_sym, expiration_min)
-            subscribed = True
-            strike_data: Any = None
-            deadline = time.time() + 2.5
-            while time.time() < deadline:
-                strike_data = api.get_realtime_strike_list(cand_sym, expiration_min)
-                if isinstance(strike_data, dict) and len(strike_data) > 0:
-                    break
-                time.sleep(0.15)
+    if expiration_min not in (1, 5, 15):
+        return False, None, False, f"Digital só suporta expiração 1m/5m/15m (solicitado {expiration_min}m)", True
 
-            if not isinstance(strike_data, dict) or not strike_data:
-                return False, None, False, "strike list vazio"
+    # Etapa 1: inscrição com timeout rígido (nenhuma ordem foi enviada se expirar aqui)
+    ok_sub, _, err_sub = _call_with_timeout(
+        lambda: api.subscribe_strike_list(cand_sym, expiration_min),
+        STRIKE_SUBSCRIBE_TIMEOUT_SEC,
+    )
+    if not ok_sub:
+        _unsubscribe_strike_async(api, cand_sym, expiration_min)
+        return (
+            False,
+            None,
+            False,
+            f"ativo sem strike list em Digital ({expiration_min}m)",
+            True,
+        )
+    if err_sub is not None:
+        _unsubscribe_strike_async(api, cand_sym, expiration_min)
+        return False, None, False, str(err_sub), True
 
-            spot_inst: Optional[str] = None
-            valid_entries: list[tuple[float, str]] = []
-            for strike_key, sides in strike_data.items():
-                if not isinstance(sides, dict):
-                    continue
-                inst_id = sides.get(action) or sides.get(action.upper())
-                if isinstance(inst_id, str) and inst_id.strip():
-                    clean_inst = inst_id.strip()
-                    if str(strike_key).strip().upper() == "SPT" or clean_inst.upper().endswith("SPT"):
-                        spot_inst = clean_inst
-                    valid_entries.append((_safe_float(strike_key, 0.0), clean_inst))
+    try:
+        # Etapa 2: leitura do strike list ao vivo (somente leitura, máx 1.2s)
+        strike_data: Any = None
+        deadline = time.time() + STRIKE_LIST_WAIT_SEC
+        while time.time() < deadline:
+            ok_rl, rl_val, err_rl = _call_with_timeout(
+                lambda: api.get_realtime_strike_list(cand_sym, expiration_min), 0.4
+            )
+            if ok_rl and err_rl is None and isinstance(rl_val, dict) and len(rl_val) > 0:
+                strike_data = rl_val
+                break
+            time.sleep(0.10)
 
-            if spot_inst:
-                chosen_inst = spot_inst
-            elif valid_entries:
-                valid_entries.sort(key=lambda pair: pair[0])
-                chosen_inst = valid_entries[len(valid_entries) // 2][1]
-            else:
-                return False, None, False, "nenhum instrument_id disponível no strike list"
+        if not isinstance(strike_data, dict) or not strike_data:
+            return (
+                False,
+                None,
+                False,
+                f"ativo fechado/indisponível em Digital ({expiration_min}m)",
+                True,
+            )
 
-            res = api.buy_digital(amount, chosen_inst)
-            if isinstance(res, tuple) and len(res) >= 2:
-                ok_buy, oid = res[0], res[1]
-                if ok_buy and _is_valid_order_id(oid):
-                    return True, str(oid), False, ""
-                return False, None, False, str(oid or "recusada no strike list")
-            if _is_valid_order_id(res):
-                return True, str(res), False, ""
-            return False, None, False, f"resposta inválida ({res})"
-        except Exception as exc:
-            return False, None, False, str(exc)
-        finally:
-            if subscribed and hasattr(api, "unsubscribe_strike_list"):
-                try:
-                    api.unsubscribe_strike_list(cand_sym, expiration_min)
-                except Exception:
-                    pass
+        spot_inst: Optional[str] = None
+        valid_entries: list[tuple[float, str]] = []
+        for strike_key, sides in strike_data.items():
+            if not isinstance(sides, dict):
+                continue
+            inst_id = sides.get(action) or sides.get(action.upper())
+            if isinstance(inst_id, str) and inst_id.strip():
+                clean_inst = inst_id.strip()
+                if str(strike_key).strip().upper() == "SPT" or clean_inst.upper().endswith("SPT"):
+                    spot_inst = clean_inst
+                valid_entries.append((_safe_float(strike_key, 0.0), clean_inst))
 
-    completed, val, exc = _call_with_timeout(_run_strike_buy, ORDER_ATTEMPT_TIMEOUT_SEC + 1.0)
-    if not completed:
-        return False, None, True, f"tempo limite ({ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s) no strike list"
-    if exc is not None:
-        return False, None, False, str(exc)
-    if isinstance(val, tuple) and len(val) == 4:
-        return val
-    return False, None, False, "falha no strike list"
+        if spot_inst:
+            chosen_inst = spot_inst
+        elif valid_entries:
+            valid_entries.sort(key=lambda pair: pair[0])
+            chosen_inst = valid_entries[len(valid_entries) // 2][1]
+        else:
+            return False, None, False, "nenhum instrument_id disponível no strike list", True
+
+        # Etapa 3: envio controlado (sem spin-loop infinito de CPU da `iqoptionapi`)
+        inner_api = getattr(api, "api", None)
+        place_fn = getattr(inner_api, "place_digital_option", None) if inner_api is not None else None
+        if callable(place_fn):
+            def _run_place_digital() -> tuple[bool, Optional[str], bool, str, bool]:
+                inner_api.digital_option_placed_id = None
+                place_fn(chosen_inst, amount)
+                buy_deadline = time.time() + DIGITAL_BUY_TIMEOUT_SEC
+                while getattr(inner_api, "digital_option_placed_id", None) is None:
+                    if time.time() >= buy_deadline:
+                        return (
+                            False,
+                            None,
+                            True,
+                            f"corretora demorou >{DIGITAL_BUY_TIMEOUT_SEC:.1f}s em Digital (reenvio bloqueado)",
+                            True,
+                        )
+                    time.sleep(0.05)
+                placed = getattr(inner_api, "digital_option_placed_id", None)
+                if _is_valid_order_id(placed):
+                    return True, str(placed), False, "", True
+                if isinstance(placed, dict):
+                    msg = placed.get("message") or placed.get("msg") or str(placed)
+                    return False, None, False, str(msg), True
+                return False, None, False, str(placed or "recusada em Digital"), True
+
+            ok_p, val_p, err_p = _call_with_timeout(_run_place_digital, DIGITAL_BUY_TIMEOUT_SEC + 0.4)
+            if not ok_p:
+                return (
+                    False,
+                    None,
+                    True,
+                    f"corretora demorou >{DIGITAL_BUY_TIMEOUT_SEC:.1f}s em Digital (reenvio bloqueado)",
+                    True,
+                )
+            if err_p is not None:
+                return False, None, False, str(err_p), True
+            if isinstance(val_p, tuple) and len(val_p) == 5:
+                return val_p
+            return False, None, False, "falha ao enviar ordem Digital", True
+
+        # Fallback caso a biblioteca não exponha `place_digital_option` diretamente
+        ok_bd, res_bd, err_bd = _call_with_timeout(
+            lambda: api.buy_digital(amount, chosen_inst),
+            DIGITAL_BUY_TIMEOUT_SEC,
+        )
+        if not ok_bd:
+            return (
+                False,
+                None,
+                True,
+                f"corretora demorou >{DIGITAL_BUY_TIMEOUT_SEC:.1f}s em Digital (reenvio bloqueado)",
+                True,
+            )
+        if err_bd is not None:
+            return False, None, False, str(err_bd), True
+        if isinstance(res_bd, tuple) and len(res_bd) >= 2:
+            ok_buy, oid = res_bd[0], res_bd[1]
+            if ok_buy and _is_valid_order_id(oid):
+                return True, str(oid), False, "", True
+            return False, None, False, str(oid or "recusada no strike list"), True
+        if _is_valid_order_id(res_bd):
+            return True, str(res_bd), False, "", True
+        return False, None, False, f"resposta inválida ({res_bd})", True
+    finally:
+        _unsubscribe_strike_async(api, cand_sym, expiration_min)
 
 
 def _try_buy_digital(
     api: Any, iq_symbol: str, amount: float, action: str, expiration_min: int
 ) -> tuple[bool, Optional[str], bool, str]:
+    """
+    Executa Digital com cooldown automático para ativos fechados/sem strike list,
+    eliminando travamentos repetidos na fila de ordens.
+    """
+    in_cd, cd_reason = _get_market_cooldown(iq_symbol, "digital")
+    if in_cd:
+        return False, None, False, cd_reason
+
     candidates = _resolve_digital_candidates(api, iq_symbol)
     errors: list[str] = []
 
     for cand_sym, cand_aid in candidates:
-        # 1. Digital Spot v2 em UTC puro (corrige bug BRT/local-TZ da iqoptionapi==7.1.1)
+        ok_sl, oid_sl, to_sl, err_sl, sl_supported = _try_buy_digital_via_strike_list(
+            api, cand_sym, amount, action, expiration_min
+        )
+        if ok_sl and oid_sl is not None:
+            _clear_market_cooldown(iq_symbol, "digital")
+            return True, oid_sl, False, ""
+        if to_sl:
+            _set_market_cooldown(iq_symbol, "digital", f"{cand_sym}: {err_sl}", duration_sec=120.0)
+            return False, None, True, f"{cand_sym} strike: {err_sl}"
+        if sl_supported:
+            errors.append(f"{cand_sym}: {err_sl}")
+            continue
+
         if cand_aid > 0:
             ok_utc, oid_utc, to_utc, err_utc = _try_buy_digital_spot_utc(
                 api, cand_aid, amount, action, expiration_min
             )
             if ok_utc and oid_utc is not None:
+                _clear_market_cooldown(iq_symbol, "digital")
                 return True, oid_utc, False, ""
             if to_utc:
+                _set_market_cooldown(iq_symbol, "digital", f"{cand_sym}: {err_utc}", duration_sec=120.0)
                 return (
                     False,
                     None,
                     True,
-                    f"{cand_sym} utc-v2: corretora demorou >{ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s (reenvio bloqueado para evitar duplicidade)",
+                    f"{cand_sym} utc-v2: corretora demorou >{DIGITAL_BUY_TIMEOUT_SEC:.1f}s (reenvio bloqueado)",
                 )
             if err_utc:
                 errors.append(f"{cand_sym} utc-v2: {err_utc}")
 
-        # 2. Tenta buy_digital_spot_v2 padrão (quando place_digital_option_v2 não está disponível)
-        if hasattr(api, "buy_digital_spot_v2"):
-            completed, res, exc = _call_with_timeout(
-                lambda sym=cand_sym: api.buy_digital_spot_v2(sym, amount, action, expiration_min),
-                ORDER_ATTEMPT_TIMEOUT_SEC,
-            )
-            if not completed:
-                return (
-                    False,
-                    None,
-                    True,
-                    f"{cand_sym} v2: corretora demorou >{ORDER_ATTEMPT_TIMEOUT_SEC:.0f}s (reenvio bloqueado)",
-                )
-            elif exc is not None:
-                if isinstance(exc, KeyError):
-                    errors.append(f"{cand_sym} v2: sem opcode digital")
-                else:
-                    errors.append(f"{cand_sym} v2: {exc}")
-            elif isinstance(res, tuple) and len(res) >= 2:
-                ok_buy, oid = res[0], res[1]
-                if ok_buy and _is_valid_order_id(oid):
-                    return True, str(oid), False, ""
-                errors.append(f"{cand_sym} v2: {oid or 'recusada'}")
-            elif _is_valid_order_id(res):
-                return True, str(res), False, ""
-            else:
-                errors.append(f"{cand_sym} v2: resposta inválida ({res})")
-
-        # 3. Fallback definitivo via strike list ao vivo da IQ Option (somente quando recusado explicitamente)
-        ok_sl, oid_sl, to_sl, err_sl = _try_buy_digital_via_strike_list(
-            api, cand_sym, amount, action, expiration_min
-        )
-        if ok_sl and oid_sl is not None:
-            return True, oid_sl, False, ""
-        if to_sl:
-            return False, None, True, f"{cand_sym} strike: {err_sl}"
-        if err_sl:
-            errors.append(f"{cand_sym} strike: {err_sl}")
-
-    return False, None, False, "; ".join(errors) if errors else "Digital indisponível para este ativo."
+    err_joined = "; ".join(errors) if errors else "Digital indisponível para este ativo."
+    if _is_unavailable_error_text(err_joined):
+        _set_market_cooldown(iq_symbol, "digital", err_joined)
+    return False, None, False, err_joined
 
 
 def execute_iq_order(
@@ -1510,21 +1893,32 @@ def execute_iq_order(
     account_mode: str = "PRACTICE",
 ) -> tuple[bool, Optional[str], str, str]:
     """
-    Executa ordem na IQ Option com direção estritamente em minúsculo ("call" / "put"),
-    resolução instantânea em memória (`-op` / Digital UTC puro) e fallback automático entre
-    binary/turbo e digital APENAS quando a corretora recusa explicitamente (nunca após timeout).
-    Retorna (ok, order_id, executed_market_type, error_message).
+    Executa ordem na IQ Option com direção em minúsculo ("call" / "put") e fallback seguro
+    entre Binary/Turbo e Digital APENAS quando a corretora recusa explicitamente (nunca após timeout).
+    Retorna `(ok, order_id, executed_market_type, error_message)`.
     """
     action = str(direction or "").strip().lower()
     if action not in ("call", "put"):
         return False, None, market_type, f"Direção inválida: {direction}"
 
+    preferred = "digital" if str(market_type or "").strip().lower() == "digital" else "binary"
+    fallback = "binary" if preferred == "digital" else "digital"
+
+    # Saída instantânea (0ms) se ambos os mercados estiverem em cooldown para este ativo
+    cd1, reason1 = _get_market_cooldown(iq_symbol, preferred)
+    cd2, reason2 = _get_market_cooldown(iq_symbol, fallback)
+    if cd1 and cd2:
+        return (
+            False,
+            None,
+            preferred,
+            f"{preferred.upper()}: {reason1} | fallback {fallback.upper()}: {reason2}",
+        )
+
     ready, conn_err = _ensure_iq_session_ready(api, account_mode)
     if not ready:
         return False, None, market_type, conn_err
 
-    preferred = "digital" if str(market_type or "").strip().lower() == "digital" else "binary"
-    fallback = "binary" if preferred == "digital" else "digital"
     safe_amount = max(1.0, round(_safe_float(amount, 2.0), 2))
     safe_exp = max(1, _safe_int(expiration_min, 1))
 
@@ -1555,11 +1949,12 @@ def _stop_current_monitor_thread(join_timeout: float = 3.0) -> None:
 
 def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
     """
-    Thread daemon de monitoramento multi-ativo (até 20 ativos):
-    1. Busca `INITIAL_CANDLES = 350` velas históricas por ativo válido.
+    Thread daemon de monitoramento multi-ativo (até 10 ativos):
+    1. Busca `INITIAL_CANDLES = 350` velas históricas por ativo válido (com timeout).
     2. Abre `start_candles_stream(asset, tf, 30)` com pausa de `0.15s` entre ativos.
-    3. Isola falhas/mercados fechados em `asset_errors[ativo]` sem afetar os demais.
-    4. Atualiza todos os ativos abertos a cada `2s` via `get_realtime_candles(asset, tf)`.
+    3. Atualiza todos os ativos abertos a cada `0.5s` via `get_realtime_candles(asset, tf)`.
+    4. Auto-recupera streams que pararem de receber ticks após quedas rápidas de rede.
+    5. Renova periodicamente `open_instruments_cache` em background (sem travar o loop).
     """
     with state_lock:
         api = state["api"]
@@ -1569,11 +1964,15 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
     if api is None or not assets_list:
         return
 
-    opened_streams: list[tuple[str, str]] = []  # list[(display_asset, iq_symbol)]
+    opened_streams: list[tuple[str, str]] = []
     last_balance_sync = time.time()
+    last_bar_sig: dict[str, tuple[int, float, float, float]] = {}
+    last_recovery_ts: dict[str, float] = {}
+
+    _trigger_open_cache_refresh_async(api, expected_session_id, force=False)
 
     try:
-        # 1. Inicialização de histórico (350 velas) + abertura de stream com pausa 0.15s
+        # 1. Inicialização de histórico (350 velas) + abertura de stream com timeout
         for asset_name in assets_list:
             if run_event.is_set():
                 break
@@ -1587,13 +1986,16 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                         )
                 continue
 
-            try:
-                raw_candles = api.get_candles(iq_symbol, tf, INITIAL_CANDLES, time.time())
-            except Exception as exc:
+            ok_hist, raw_candles, exc_hist = _call_with_timeout(
+                lambda s=iq_symbol: api.get_candles(s, tf, INITIAL_CANDLES, time.time()),
+                8.0,
+            )
+            if not ok_hist or exc_hist is not None:
+                err_txt = str(exc_hist) if exc_hist is not None else "tempo limite ao buscar histórico"
                 with state_lock:
                     if state["session_id"] == expected_session_id:
                         state["asset_errors"][asset_name] = (
-                            f"Falha ao buscar velas de {asset_name}: {exc}"
+                            f"Falha ao buscar velas de {asset_name}: {err_txt}"
                         )
                 continue
 
@@ -1606,7 +2008,7 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                         )
                 continue
 
-            now_sec = int(time.time())
+            now_sec = int(_get_broker_now_sec(api))
             max_stale_lag = max(300, tf * 4)
             is_stale_closed = (now_sec - int(merged[-1]["to"])) > max_stale_lag
 
@@ -1624,21 +2026,31 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
             if is_stale_closed:
                 continue
 
-            try:
-                api.start_candles_stream(iq_symbol, tf, 30)
-                opened_streams.append((asset_name, iq_symbol))
-            except Exception as exc:
+            ok_st, _, exc_st = _call_with_timeout(
+                lambda s=iq_symbol: api.start_candles_stream(s, tf, 30),
+                4.0,
+            )
+            if not ok_st or exc_st is not None:
+                err_txt = str(exc_st) if exc_st is not None else "tempo limite ao iniciar stream"
                 with state_lock:
                     if state["session_id"] == expected_session_id:
                         state["asset_errors"][asset_name] = (
-                            f"Falha ao iniciar stream de {asset_name}: {exc}"
+                            f"Falha ao iniciar stream de {asset_name}: {err_txt}"
                         )
                 continue
+
+            opened_streams.append((asset_name, iq_symbol))
+            last_bar_sig[asset_name] = (
+                int(merged[-1]["to"]),
+                float(merged[-1]["close"]),
+                float(merged[-1]["volume"]),
+                time.time(),
+            )
 
             if run_event.wait(STREAM_INIT_DELAY_SEC):
                 break
 
-        # 2. Loop contínuo a cada 2.0s lendo `get_realtime_candles`
+        # 2. Loop contínuo a cada 0.5s lendo `get_realtime_candles`
         while not run_event.is_set():
             cycle_start = time.time()
 
@@ -1659,6 +2071,8 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                 tg_token = str(state["telegram_token"] or "")
                 tg_chat = str(state["telegram_chat_id"] or "")
 
+            now_broker_cycle = _get_broker_now_sec(api)
+
             for asset_name, iq_symbol in opened_streams:
                 if run_event.is_set():
                     break
@@ -1674,44 +2088,85 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                             )
                     continue
 
-                if not rt_items:
-                    continue
+                updated_buf: list[dict[str, Any]] = []
+                last_sig_to = 0
+                if rt_items:
+                    with state_lock:
+                        if state["session_id"] != expected_session_id:
+                            break
+                        prev_buf = list(state["candles_buffer"].get(asset_name) or [])
+                        updated_buf = merge_candle_buffers(prev_buf, rt_items, tf, INITIAL_CANDLES)
+                        if updated_buf:
+                            state["candles_buffer"][asset_name] = updated_buf
+                            state["last_candle_by_asset"][asset_name] = updated_buf[-1]
+                            state["asset_errors"].pop(asset_name, None)
+                        last_sig_to = int(state["last_signal_bar"].get(asset_name) or 0)
 
-                with state_lock:
-                    if state["session_id"] != expected_session_id:
-                        break
-                    prev_buf = list(state["candles_buffer"].get(asset_name) or [])
-                    updated_buf = merge_candle_buffers(prev_buf, rt_items, tf, INITIAL_CANDLES)
-                    if updated_buf:
-                        state["candles_buffer"][asset_name] = updated_buf
-                        state["last_candle_by_asset"][asset_name] = updated_buf[-1]
-                        state["asset_errors"].pop(asset_name, None)
-                    last_sig_to = int(state["last_signal_bar"].get(asset_name) or 0)
+                # Detecção e auto-recuperação de stream congelado (pós-queda de rede móvel)
+                now_local = time.time()
+                if updated_buf:
+                    latest_b = updated_buf[-1]
+                    sig_now = (int(latest_b["to"]), float(latest_b["close"]), float(latest_b["volume"]))
+                    prev_sig = last_bar_sig.get(asset_name)
+                    if prev_sig is None or sig_now != prev_sig[:3]:
+                        last_bar_sig[asset_name] = (sig_now[0], sig_now[1], sig_now[2], now_local)
+                    else:
+                        stale_age = now_local - prev_sig[3]
+                        bar_lag = now_broker_cycle - int(latest_b["to"])
+                        last_rec = last_recovery_ts.get(asset_name, 0.0)
+                        if (
+                            (stale_age >= max(STREAM_STALE_SEC, tf * 0.85) or bar_lag >= 12.0)
+                            and (now_local - last_rec) >= STREAM_RECOVERY_COOLDOWN_SEC
+                        ):
+                            last_recovery_ts[asset_name] = now_local
+                            ok_rf, fresh_raw, err_rf = _call_with_timeout(
+                                lambda s=iq_symbol: api.get_candles(s, tf, 8, time.time()),
+                                3.0,
+                            )
+                            if ok_rf and err_rf is None and isinstance(fresh_raw, list) and fresh_raw:
+                                with state_lock:
+                                    if state["session_id"] == expected_session_id:
+                                        cur_b = list(state["candles_buffer"].get(asset_name) or [])
+                                        updated_buf = merge_candle_buffers(cur_b, fresh_raw, tf, INITIAL_CANDLES)
+                                        if updated_buf:
+                                            state["candles_buffer"][asset_name] = updated_buf
+                                            state["last_candle_by_asset"][asset_name] = updated_buf[-1]
+                                            lb = updated_buf[-1]
+                                            last_bar_sig[asset_name] = (
+                                                int(lb["to"]),
+                                                float(lb["close"]),
+                                                float(lb["volume"]),
+                                                time.time(),
+                                            )
+                            _call_with_timeout(
+                                lambda s=iq_symbol: api.start_candles_stream(s, tf, 30),
+                                2.0,
+                            )
 
                 if not updated_buf:
                     continue
 
-                # Estratégias avaliadas no frontend (QuadCode Lua / SMA100+MACD+RSI / Velas Consecutivas)
-                # disparam EXCLUSIVAMENTE via POST /api/trade/execute no fechamento completo da vela —
-                # evita duplicidade de sinais/ordens entre monitor_loop e frontend!
+                # Estratégias avaliadas no frontend disparam EXCLUSIVAMENTE via POST /api/trade/execute
                 if strategy_name in (
                     "quadcode_script",
+                    "js_script",
                     "sma100_macd_rsi",
                     "consecutive_candles",
                     "client_script",
                 ):
                     continue
 
-                # Avaliação server-side estritamente em VELAS FECHADAS (sem janela pré-fechamento)
-                now_sec = int(time.time())
-                closed_buf = [b for b in updated_buf if int(b["to"]) <= now_sec]
+                # Avaliação server-side estritamente em VELAS FECHADAS (com trava de atraso)
+                now_broker = _get_broker_now_sec(api)
+                closed_buf = [b for b in updated_buf if int(b["to"]) <= int(now_broker)]
                 if not closed_buf:
                     continue
 
                 last_closed = closed_buf[-1]
                 bar_to = int(last_closed["to"])
+                max_delay = _max_entry_delay_for_tf(tf)
 
-                if bar_to > last_sig_to:
+                if bar_to > last_sig_to and (now_broker - bar_to) <= max_delay:
                     if strategy_name == "consecutive_3":
                         direction = evaluate_consecutive_3(closed_buf, 3)
                         strat_label = "Velas Consecutivas (3x)"
@@ -1745,37 +2200,57 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                         order_executed = False
                         executed_market = market_type
                         order_error = ""
+                        exec_ts = _get_broker_now_sec(api)
+                        target_exp_ts = bar_to + max(60, expiration_min * 60)
+
                         if auto_trade:
-                            lock_acquired = iq_action_lock.acquire(timeout=ORDER_LOCK_TIMEOUT_SEC)
-                            if lock_acquired:
-                                try:
-                                    ok_buy, oid, used_mkt, buy_err = execute_iq_order(
-                                        api,
-                                        iq_symbol,
-                                        amount,
-                                        direction,
-                                        expiration_min,
-                                        market_type,
-                                        account_mode,
-                                    )
-                                    if ok_buy and oid is not None:
-                                        order_id = oid
-                                        order_executed = True
-                                        executed_market = used_mkt
-                                    else:
-                                        order_error = buy_err or "Corretora recusou a abertura da ordem."
-                                        with state_lock:
-                                            state["last_error"] = (
-                                                f"Falha ao executar ordem em {asset_name}: {order_error}"
-                                            )
-                                finally:
-                                    iq_action_lock.release()
+                            cd_b, r_b = _get_market_cooldown(iq_symbol, "binary")
+                            cd_d, r_d = _get_market_cooldown(iq_symbol, "digital")
+                            if cd_b and cd_d:
+                                order_error = f"BINARY: {r_b} | DIGITAL: {r_d}"
                             else:
-                                order_error = "Fila de ordens ocupada na corretora (tempo limite de espera)."
-                                with state_lock:
-                                    state["last_error"] = (
-                                        f"Falha ao executar ordem em {asset_name}: {order_error}"
-                                    )
+                                lock_acquired = iq_action_lock.acquire(timeout=ORDER_LOCK_TIMEOUT_SEC)
+                                if lock_acquired:
+                                    try:
+                                        now_after_lock = _get_broker_now_sec(api)
+                                        lag_after_lock = now_after_lock - bar_to
+                                        if lag_after_lock > max_delay:
+                                            order_error = (
+                                                f"Sinal atrasado (+{lag_after_lock:.1f}s > {max_delay:.0f}s) "
+                                                "após fila; ordem bloqueada para evitar slippage."
+                                            )
+                                        else:
+                                            exec_ts = now_after_lock
+                                            ok_buy, oid, used_mkt, buy_err = execute_iq_order(
+                                                api,
+                                                iq_symbol,
+                                                amount,
+                                                direction,
+                                                expiration_min,
+                                                market_type,
+                                                account_mode,
+                                            )
+                                            if ok_buy and oid is not None:
+                                                order_id = oid
+                                                order_executed = True
+                                                executed_market = used_mkt
+                                                target_exp_ts = _compute_iq_expiration_ts(
+                                                    exec_ts, expiration_min, executed_market
+                                                )
+                                            else:
+                                                order_error = buy_err or "Corretora recusou a abertura da ordem."
+                                                with state_lock:
+                                                    state["last_error"] = (
+                                                        f"Falha ao executar ordem em {asset_name}: {order_error}"
+                                                    )
+                                    finally:
+                                        iq_action_lock.release()
+                                else:
+                                    order_error = "Fila de ordens ocupada na corretora (tempo limite de espera)."
+                                    with state_lock:
+                                        state["last_error"] = (
+                                            f"Falha ao executar ordem em {asset_name}: {order_error}"
+                                        )
 
                         tg_sent = False
                         tg_error: Optional[str] = None
@@ -1785,7 +2260,7 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                                 f"Ordem #{html.escape(str(order_id))} ({executed_market.upper()} ${amount:.2f})"
                                 if order_executed and order_id
                                 else (
-                                    f"⚠️ Ordem falhou: {html.escape(order_error)}"
+                                    f"⚠️ Ordem não aberta: {html.escape(order_error)}"
                                     if auto_trade and order_error
                                     else "Somente Sinal"
                                 )
@@ -1823,6 +2298,7 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                             "market_type": executed_market if order_executed else None,
                             "expiration": expiration_min,
                             "entry_candle_to": bar_to,
+                            "expiration_ts": target_exp_ts,
                             "trigger_seconds_left": 0,
                         }
 
@@ -1831,6 +2307,7 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                                 state["signals"].insert(0, sig_entry)
                                 state["signals"] = state["signals"][:MAX_SIGNALS]
 
+                        order_failed = bool(auto_trade and not order_executed)
                         threading.Thread(
                             target=_resolve_signal_outcome_daemon,
                             args=(
@@ -1845,23 +2322,31 @@ def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
                                 expiration_min,
                                 tf,
                                 bar_to,
+                                target_exp_ts,
+                                not order_failed,
+                                not order_failed,
                             ),
                             daemon=True,
                         ).start()
+
+            # Renovação periódica e não-bloqueante do cache de ativos abertos
+            _trigger_open_cache_refresh_async(api, expected_session_id, force=False)
 
             # Sincronização periódica de saldo em background (sem bloquear rotas GET)
             if (time.time() - last_balance_sync) >= BALANCE_SYNC_INTERVAL_SEC:
                 last_balance_sync = time.time()
                 try:
-                    latest_bal = round(float(api.get_balance()), 2)
-                    with state_lock:
-                        if state["session_id"] == expected_session_id and state["connected"]:
-                            state["balance"] = latest_bal
+                    ok_bal, latest_bal_raw, err_bal = _call_with_timeout(api.get_balance, 2.5)
+                    if ok_bal and err_bal is None and latest_bal_raw is not None:
+                        latest_bal = round(float(latest_bal_raw), 2)
+                        with state_lock:
+                            if state["session_id"] == expected_session_id and state["connected"]:
+                                state["balance"] = latest_bal
                 except Exception:
                     pass
 
             elapsed = time.time() - cycle_start
-            run_event.wait(max(0.1, MONITOR_INTERVAL_SEC - elapsed))
+            run_event.wait(max(0.05, MONITOR_INTERVAL_SEC - elapsed))
     finally:
         for _, iq_symbol in opened_streams:
             try:
@@ -2034,6 +2519,10 @@ def api_connect() -> tuple[Response, int] | Response:
     initial_opcodes = read_actives_opcodes()
     new_session_id = str(uuid.uuid4())
 
+    with timesync_lock:
+        timesync_tracker["last_srv_ts"] = 0.0
+        timesync_tracker["last_change_local"] = 0.0
+
     with state_lock:
         state["session_id"] = new_session_id
         state["api"] = api
@@ -2052,13 +2541,14 @@ def api_connect() -> tuple[Response, int] | Response:
         state["candles_buffer"] = {}
         state["last_candle_by_asset"] = {}
         state["last_signal_bar"] = {}
+        state["market_cooldowns"] = {}
+        state["open_cache_refreshing"] = False
         state["available_assets"] = initial_opcodes
         if tg_token:
             state["telegram_token"] = tg_token
         if tg_chat_id:
             state["telegram_chat_id"] = tg_chat_id
 
-    # Atualização completa de opcodes (~15-20s) em background sem travar o login
     threading.Thread(
         target=_update_actives_opcode_daemon,
         args=(api, new_session_id),
@@ -2092,7 +2582,9 @@ def api_disconnect() -> Response:
         state["last_candle_by_asset"] = {}
         state["asset_errors"] = {}
         state["last_signal_bar"] = {}
+        state["market_cooldowns"] = {}
         state["last_error"] = ""
+        state["open_cache_refreshing"] = False
 
     if old_api is not None:
         try:
@@ -2107,10 +2599,20 @@ def api_disconnect() -> Response:
 @app.route("/api/assets", methods=["GET"])
 def api_assets() -> Response:
     with state_lock:
-        assets_snapshot = list(state["available_assets"])
+        assets_snapshot = set(state["available_assets"])
+        open_cache = state.get("open_instruments_cache") or {}
+        for m_key in ("turbo", "binary", "digital"):
+            m_map = open_cache.get(m_key)
+            if isinstance(m_map, dict):
+                for sym_key in m_map.keys():
+                    clean = str(sym_key or "").strip().upper()
+                    if clean and "OTC" in clean:
+                        assets_snapshot.add(clean)
     if not assets_snapshot:
-        assets_snapshot = read_actives_opcodes()
-    return jsonify({"assets": sorted(set(assets_snapshot))})
+        assets_snapshot.update(read_actives_opcodes())
+    assets_snapshot.update(DEFAULT_FALLBACK_ASSETS)
+    otc_only = sorted(s for s in assets_snapshot if "OTC" in str(s).upper())
+    return jsonify({"assets": otc_only})
 
 
 @app.route("/api/account/balance", methods=["GET"])
@@ -2187,9 +2689,15 @@ def api_monitor_start() -> tuple[Response, int] | Response:
 
     timeframe = max(60, _safe_int(body.get("timeframe"), 60))
     raw_strategy = str(body.get("strategy") or "quadcode_script").strip().lower()
-    if raw_strategy in ("consecutive_3", "consecutive_candles"):
+    if raw_strategy == "consecutive_3":
         strategy = "consecutive_3"
-    elif raw_strategy in ("quadcode_script", "sma100_macd_rsi", "client_script"):
+    elif raw_strategy in (
+        "quadcode_script",
+        "js_script",
+        "sma100_macd_rsi",
+        "consecutive_candles",
+        "client_script",
+    ):
         strategy = raw_strategy
     else:
         strategy = "score_pro_v5"
@@ -2210,7 +2718,6 @@ def api_monitor_start() -> tuple[Response, int] | Response:
     stop_event = run_event
 
     with state_lock:
-        # Preserva velas já carregadas de ativos que permaneceram na lista caso timeframe seja igual
         same_tf = int(state["timeframe"] or 60) == timeframe
         prev_buffers = dict(state["candles_buffer"]) if same_tf else {}
         prev_last = dict(state["last_candle_by_asset"]) if same_tf else {}
@@ -2230,6 +2737,7 @@ def api_monitor_start() -> tuple[Response, int] | Response:
         state["asset_errors"] = {}
         state["last_signal_bar"] = {}
         state["executed_trade_keys"] = set()
+        state["market_cooldowns"] = {}
         state["candles_buffer"] = {
             a: prev_buffers[a] for a in active_assets if a in prev_buffers
         }
@@ -2285,13 +2793,11 @@ def api_monitor_stop() -> Response:
 
 @app.route("/api/status", methods=["GET"])
 def api_status() -> Response:
-    """
-    Leitura 100% em memória protegida por `state_lock` (nunca bloqueia na IQ Option).
-    Retorna até 310 velas por ativo em `candles_by_asset` para o motor QuadCode Lua.
-    """
+    """Leitura 100% em memória protegida por `state_lock` (nunca bloqueia na IQ Option)."""
     query_asset = (request.args.get("asset") or "").strip().upper()
 
     with state_lock:
+        api = state["api"]
         active_assets = list(state["assets"])
         focused = query_asset or str(state["focused_asset"] or "")
         if not focused and active_assets:
@@ -2332,6 +2838,7 @@ def api_status() -> Response:
             "last_candle_by_asset": last_candle_by_asset,
             "asset_errors": dict(state["asset_errors"]),
             "last_error": str(state["last_error"] or ""),
+            "server_time": round(_get_broker_now_sec(api) if api is not None else time.time(), 3),
         }
 
     return jsonify(payload)
@@ -2375,9 +2882,9 @@ def api_signals() -> Response:
 @app.route("/api/order/execute", methods=["POST"])
 def api_trade_execute() -> tuple[Response, int] | Response:
     """
-    Recebe um sinal confirmado no fechamento completo da vela vindo do motor QuadCode Lua
-    ou de estratégias do frontend, executa a ordem real na IQ Option (1 ou múltiplos ativos,
-    PRACTICE ou REAL) quando auto_trade estiver ativo, envia Telegram e agenda a resolução WIN/LOSS.
+    Recebe sinal confirmado no fechamento da vela vindo do motor QuadCode Lua ou frontend,
+    valida a janela de entrada (`-4s..+12s` em M1), evita lock contention em ativos suspensos,
+    executa a ordem na IQ Option, envia Telegram e agenda a resolução no vencimento real.
     """
     body = _json_body()
     asset_name = str(body.get("asset") or "").strip().upper()
@@ -2406,7 +2913,7 @@ def api_trade_execute() -> tuple[Response, int] | Response:
         default_exp = int(state["expiration"] or max(1, default_tf // 60))
         default_tg_token = str(state["telegram_token"] or "")
         default_tg_chat = str(state["telegram_chat_id"] or "")
-        last_buf_bar = (state["candles_buffer"].get(asset_name) or [None])[-1]
+        asset_buf = list(state["candles_buffer"].get(asset_name) or [])
 
     if not is_connected or api is None:
         return (
@@ -2421,15 +2928,50 @@ def api_trade_execute() -> tuple[Response, int] | Response:
         )
 
     timeframe = max(60, _safe_int(body.get("timeframe"), default_tf))
-    expiration_min = max(1, _safe_int(body.get("expiration"), max(1, timeframe // 60) if body.get("timeframe") else default_exp))
-    entry_candle_to = _safe_int(
-        body.get("entry_candle_to"),
-        int(last_buf_bar["to"]) if isinstance(last_buf_bar, dict) and last_buf_bar.get("to") else int(time.time()),
+    expiration_min = max(
+        1,
+        _safe_int(
+            body.get("expiration"),
+            max(1, timeframe // 60) if body.get("timeframe") else default_exp,
+        ),
     )
+
+    now_broker = _get_broker_now_sec(api)
+    max_delay = _max_entry_delay_for_tf(timeframe)
+
+    # Identifica a última vela realmente fechada no buffer
+    last_closed_bar: Optional[dict[str, Any]] = None
+    for bar in reversed(asset_buf):
+        if int(bar.get("to") or 0) <= int(now_broker):
+            last_closed_bar = bar
+            break
+    last_any_bar = asset_buf[-1] if asset_buf else None
+    ref_bar = last_closed_bar or last_any_bar
+
     price = _safe_float(
         body.get("price"),
-        float(last_buf_bar["close"]) if isinstance(last_buf_bar, dict) and last_buf_bar.get("close") is not None else 0.0,
+        float(ref_bar["close"]) if isinstance(ref_bar, dict) and ref_bar.get("close") is not None else 0.0,
     )
+
+    raw_entry_to = _normalize_unix_sec(body.get("entry_candle_to"))
+    if raw_entry_to > 0:
+        entry_candle_to = raw_entry_to
+        # Reconciliação inteligente: se o frontend mandou o `to` da vela aberta (+timeframe),
+        # mas o preço bate exatamente com o fechamento da última vela fechada dentro da janela,
+        # ajusta automaticamente para a vela fechada para não perder a operação.
+        if (
+            isinstance(last_closed_bar, dict)
+            and entry_candle_to == int(last_closed_bar["to"]) + timeframe
+            and price > 0
+            and abs(price - float(last_closed_bar["close"])) <= max(1e-6, price * 1e-5)
+            and 0.0 <= (now_broker - int(last_closed_bar["to"])) <= max_delay
+        ):
+            entry_candle_to = int(last_closed_bar["to"])
+    elif isinstance(ref_bar, dict) and ref_bar.get("to"):
+        entry_candle_to = int(ref_bar["to"])
+    else:
+        entry_candle_to = (int(now_broker) // timeframe) * timeframe
+
     auto_trade = (
         bool(body["auto_trade"]) if isinstance(body.get("auto_trade"), bool) else default_auto_trade
     )
@@ -2522,34 +3064,85 @@ def api_trade_execute() -> tuple[Response, int] | Response:
     order_executed = False
     executed_market = market_type
     order_error = ""
+    target_exp_ts = entry_candle_to + max(60, expiration_min * 60)
+    entry_lag = now_broker - entry_candle_to
 
     if auto_trade:
-        lock_acquired = iq_action_lock.acquire(timeout=ORDER_LOCK_TIMEOUT_SEC)
-        if lock_acquired:
-            try:
-                ok_buy, oid, used_mkt, buy_err = execute_iq_order(
-                    api,
-                    iq_symbol,
-                    amount,
-                    direction,
-                    expiration_min,
-                    market_type,
-                    account_mode,
-                )
-                if ok_buy and oid is not None:
-                    order_id = oid
-                    order_executed = True
-                    executed_market = used_mkt
-                else:
-                    order_error = buy_err or "Corretora recusou a abertura da ordem."
-                    with state_lock:
-                        state["last_error"] = f"Falha ao executar ordem em {asset_name}: {order_error}"
-            finally:
-                iq_action_lock.release()
-        else:
-            order_error = "Fila de ordens ocupada na corretora (tempo limite de espera)."
+        # 0. Saída instantânea sem adquirir lock se ambos os mercados estão em cooldown (ex.: XRPUSD suspenso)
+        cd_bin, reason_bin = _get_market_cooldown(iq_symbol, "binary")
+        cd_dig, reason_dig = _get_market_cooldown(iq_symbol, "digital")
+        if cd_bin and cd_dig:
+            order_error = f"BINARY: {reason_bin} | DIGITAL: {reason_dig}"
             with state_lock:
-                state["last_error"] = f"Falha ao executar ordem em {asset_name}: {order_error}"
+                state["last_error"] = f"Ativo indisponível ({asset_name}): {order_error}"
+        else:
+            # 1. Trava de vela aberta (aguarda até 4s se chegou ligeiramente antes de `:00`)
+            early_sec = entry_candle_to - now_broker
+            if early_sec > MAX_EARLY_WAIT_SEC:
+                order_error = (
+                    f"Vela ainda aberta (faltam {early_sec:.1f}s para fechar; máx {MAX_EARLY_WAIT_SEC:.0f}s). "
+                    "Ordem bloqueada para evitar repaint e vencimento fora da vela."
+                )
+                with state_lock:
+                    state["last_error"] = f"Ordem bloqueada em {asset_name}: {order_error}"
+            else:
+                if early_sec > 0:
+                    time.sleep(early_sec + 0.08)
+                    now_broker = _get_broker_now_sec(api)
+
+                # 2. Trava de atraso máximo (`12s` em M1, sempre abaixo da virada de 30s)
+                entry_lag = now_broker - entry_candle_to
+                if entry_lag > max_delay:
+                    order_error = (
+                        f"Sinal atrasado (+{entry_lag:.1f}s após fechamento; limite {max_delay:.0f}s "
+                        f"p/ M{max(1, timeframe // 60)}). Ordem bloqueada para evitar slippage."
+                    )
+                    with state_lock:
+                        state["last_error"] = f"Ordem bloqueada em {asset_name}: {order_error}"
+                else:
+                    lock_acquired = iq_action_lock.acquire(timeout=ORDER_LOCK_TIMEOUT_SEC)
+                    if lock_acquired:
+                        try:
+                            # 3. Revalida atraso após aguardar a fila de ordens
+                            now_after_lock = _get_broker_now_sec(api)
+                            entry_lag = now_after_lock - entry_candle_to
+                            if entry_lag > max_delay:
+                                order_error = (
+                                    f"Sinal atrasado após fila (+{entry_lag:.1f}s > {max_delay:.0f}s). "
+                                    "Ordem bloqueada para proteger o ponto de entrada."
+                                )
+                                with state_lock:
+                                    state["last_error"] = f"Ordem bloqueada em {asset_name}: {order_error}"
+                            else:
+                                exec_ts = now_after_lock
+                                ok_buy, oid, used_mkt, buy_err = execute_iq_order(
+                                    api,
+                                    iq_symbol,
+                                    amount,
+                                    direction,
+                                    expiration_min,
+                                    market_type,
+                                    account_mode,
+                                )
+                                if ok_buy and oid is not None:
+                                    order_id = oid
+                                    order_executed = True
+                                    executed_market = used_mkt
+                                    target_exp_ts = _compute_iq_expiration_ts(
+                                        exec_ts, expiration_min, executed_market
+                                    )
+                                else:
+                                    order_error = buy_err or "Corretora recusou a abertura da ordem."
+                                    with state_lock:
+                                        state["last_error"] = (
+                                            f"Falha ao executar ordem em {asset_name}: {order_error}"
+                                        )
+                        finally:
+                            iq_action_lock.release()
+                    else:
+                        order_error = "Fila de ordens ocupada na corretora (tempo limite de espera)."
+                        with state_lock:
+                            state["last_error"] = f"Falha ao executar ordem em {asset_name}: {order_error}"
 
     tg_sent = False
     tg_error: Optional[str] = None
@@ -2560,7 +3153,7 @@ def api_trade_execute() -> tuple[Response, int] | Response:
                 f"Ordem #{html.escape(str(order_id))} ({executed_market.upper()} ${amount:.2f})"
                 if order_executed and order_id
                 else (
-                    f"⚠️ Ordem falhou: {html.escape(order_error)}"
+                    f"⚠️ Ordem não aberta: {html.escape(order_error)}"
                     if auto_trade and order_error
                     else "Somente Sinal"
                 )
@@ -2600,6 +3193,8 @@ def api_trade_execute() -> tuple[Response, int] | Response:
         "market_type": executed_market if order_executed else None,
         "expiration": expiration_min,
         "entry_candle_to": entry_candle_to,
+        "expiration_ts": target_exp_ts,
+        "entry_lag_sec": round(max(0.0, float(entry_lag)), 2),
         "trigger_seconds_left": 0,
     }
 
@@ -2608,6 +3203,7 @@ def api_trade_execute() -> tuple[Response, int] | Response:
             state["signals"].insert(0, sig_entry)
             state["signals"] = state["signals"][:MAX_SIGNALS]
 
+    order_failed = bool(auto_trade and not order_executed)
     threading.Thread(
         target=_resolve_signal_outcome_daemon,
         args=(
@@ -2622,6 +3218,9 @@ def api_trade_execute() -> tuple[Response, int] | Response:
             expiration_min,
             timeframe,
             entry_candle_to,
+            target_exp_ts,
+            not order_failed,
+            not order_failed,
         ),
         daemon=True,
     ).start()

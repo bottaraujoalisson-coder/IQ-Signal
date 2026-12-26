@@ -54,6 +54,40 @@ export interface HealthResponse {
   uptime_seconds?: number;
 }
 
+export function buildStatusQuery(options?: {
+  focusedAsset?: string;
+  compact?: boolean;
+  candlesLimit?: number;
+}): string {
+  if (!options) return '';
+  const params = new URLSearchParams();
+  if (options.compact) {
+    params.set('compact', '1');
+  }
+  const cleanAsset = options.focusedAsset?.trim().toUpperCase();
+  if (cleanAsset) {
+    params.set('asset', cleanAsset);
+  }
+  if (typeof options.candlesLimit === 'number' && Number.isFinite(options.candlesLimit) && options.candlesLimit > 0) {
+    params.set('candles_limit', String(Math.min(350, Math.max(2, Math.floor(options.candlesLimit)))));
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
+
+/**
+ * Separates client-side strategies (`quadcode_script`, `sma100_macd_rsi`, `consecutive_candles`)
+ * from server-side Python strategies (`score_pro_v5`, `consecutive_3`) without rewriting
+ * `consecutive_candles` to `consecutive_3`.
+ */
+export function mapStrategyForBackendStart(
+  strategy: MonitorStartRequest['strategy'],
+): MonitorStartRequest['strategy'] {
+  if (strategy === 'custom_backend') return 'score_pro_v5';
+  if (strategy === 'consecutive_3') return 'consecutive_3';
+  return strategy;
+}
+
 export function normalizeTelegramDetectPayload(raw: unknown): TelegramDetectResponse {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const topChatId =
@@ -293,10 +327,19 @@ export const backendApi = {
     backendUrl: string,
     sessionToken?: string | null,
     timeoutMs: number = 8000,
-    focusedAsset?: string,
+    optionsOrAsset?:
+      | string
+      | {
+          focusedAsset?: string;
+          compact?: boolean;
+          candlesLimit?: number;
+        },
   ): Promise<StatusResponse> {
-    const cleanAsset = focusedAsset?.trim().toUpperCase();
-    const query = cleanAsset ? `?asset=${encodeURIComponent(cleanAsset)}` : '';
+    const opts =
+      typeof optionsOrAsset === 'string'
+        ? { focusedAsset: optionsOrAsset }
+        : optionsOrAsset ?? {};
+    const query = buildStatusQuery(opts);
     return requestJson<StatusResponse>(
       backendUrl,
       `/api/status${query}`,

@@ -1,14 +1,34 @@
-import { useState } from 'react';
-import { CheckCircle2, Clock, RefreshCw, XCircle } from 'lucide-react';
-import type {
-  Candle,
-  ClosedCandleConditionsSummary,
-  ScriptPlotLine,
-  ScriptShapeEvent,
-  SignalDirection,
-  SignalItem,
-  StrategyConditionItem,
-  StrategyType,
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent,
+  type TouchEvent,
+  type WheelEvent,
+} from 'react';
+import {
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Radio,
+  RefreshCw,
+  XCircle,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  DEFAULT_CHART_BARS,
+  MAX_CHART_BARS,
+  MIN_CHART_BARS,
+  type Candle,
+  type ClosedCandleConditionsSummary,
+  type ScriptPlotLine,
+  type ScriptShapeEvent,
+  type SignalDirection,
+  type SignalItem,
+  type StrategyConditionItem,
+  type StrategyType,
 } from '../types';
 import {
   calculateConsecutiveStreak,
@@ -21,6 +41,7 @@ import {
   parseSignalDate,
   splitClosedAndFormingCandles,
 } from '../core/strategy';
+import { computeChartPanWindow } from '../core/chartNavigation';
 
 interface CandleVisualizerProps {
   candles: Candle[];
@@ -29,6 +50,8 @@ interface CandleVisualizerProps {
   signals?: SignalItem[];
   conditionsSummary?: ClosedCandleConditionsSummary | null;
   closedCandleCount?: number;
+  visibleBars?: number;
+  onChangeVisibleBars?: (bars: number) => void;
   asset: string;
   timeframe: number;
   strategy: StrategyType;
@@ -58,6 +81,11 @@ interface ChartMarker {
   source: 'script' | 'live_signal';
 }
 
+function clampBars(val: number): number {
+  if (!Number.isFinite(val)) return DEFAULT_CHART_BARS;
+  return Math.max(MIN_CHART_BARS, Math.min(MAX_CHART_BARS, Math.round(val)));
+}
+
 function normalizeLabel(raw: string, maxLen = 9): string {
   const cleaned = raw.trim().replace(/\s+/g, ' ');
   if (!cleaned) return '';
@@ -83,7 +111,6 @@ function matchCandleIndexForTimestamp(
   timeframeSec: number,
 ): number {
   const safeTf = Math.max(60, timeframeSec);
-  // First try exact enclosing candle [to - tf, to]
   for (let i = recent.length - 1; i >= 0; i--) {
     const c = recent[i];
     const fromSec = c.to - safeTf;
@@ -101,6 +128,8 @@ export function CandleVisualizer({
   signals = [],
   conditionsSummary = null,
   closedCandleCount,
+  visibleBars = DEFAULT_CHART_BARS,
+  onChangeVisibleBars,
   asset,
   timeframe,
   strategy,
@@ -117,23 +146,162 @@ export function CandleVisualizer({
   syncingAsset = false,
   onSyncAssetOnServer,
 }: CandleVisualizerProps) {
-  const [visibleBars, setVisibleBars] = useState<36 | 60 | 100>(60);
-  const recent = candles.slice(-visibleBars);
+  const clampedBars = clampBars(visibleBars);
+  const [panOffset, setPanOffset] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const pinchStartRef = useRef<{ dist: number; startBars: number } | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startOffset: number;
+    width: number;
+    lockedAxis: 'x' | 'y' | null;
+  } | null>(null);
+
+  useEffect(() => {
+    setPanOffset(0);
+  }, [asset, timeframe]);
+
+  const panWindow = computeChartPanWindow(candles.length, clampedBars, panOffset);
+  const canPanLeft = panWindow.clampedPanOffset < panWindow.maxPanOffset;
+  const canPanRight = panWindow.clampedPanOffset > 0;
+  const panStep = Math.max(2, Math.round(clampedBars * 0.25));
+
+  const updatePanOffset = (nextOffset: number) => {
+    const computed = computeChartPanWindow(candles.length, clampedBars, nextOffset);
+    setPanOffset(computed.clampedPanOffset);
+  };
+
+  const stepPan = (delta: number) => {
+    setPanOffset(
+      (prev) => computeChartPanWindow(candles.length, clampedBars, prev + delta).clampedPanOffset,
+    );
+  };
+
+  const setBars = (next: number) => {
+    const clamped = clampBars(next);
+    if (onChangeVisibleBars && clamped !== clampedBars) {
+      onChangeVisibleBars(clamped);
+    }
+  };
+
+  const handleWheelZoom = (e: WheelEvent<HTMLDivElement>) => {
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) >= 4) {
+      if (panWindow.maxPanOffset > 0) {
+        e.preventDefault();
+        stepPan(e.deltaX > 0 ? -3 : 3);
+      }
+      return;
+    }
+    if (!onChangeVisibleBars) return;
+    if (Math.abs(e.deltaY) < 4) return;
+    e.preventDefault();
+    const step = e.deltaY > 0 ? 4 : -4;
+    setBars(clampedBars + step);
+  };
+
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (pinchStartRef.current || panWindow.maxPanOffset <= 0) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startOffset: panWindow.clampedPanOffset,
+      width: e.currentTarget.clientWidth || 320,
+      lockedAxis: null,
+    };
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (pinchStartRef.current) {
+      dragRef.current = null;
+      setIsDragging(false);
+      return;
+    }
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (drag.lockedAxis === null) {
+      if (Math.hypot(dx, dy) < 6) return;
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        drag.lockedAxis = 'x';
+        setIsDragging(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore synthetic pointer events without active capture
+        }
+      } else {
+        drag.lockedAxis = 'y';
+        return;
+      }
+    }
+
+    if (drag.lockedAxis !== 'x') return;
+    const effectivePlotPx = Math.max(120, drag.width * 0.85);
+    const barsPerPx = clampedBars / effectivePlotPx;
+    const deltaBars = Math.round(dx * barsPerPx);
+    updatePanOffset(drag.startOffset + deltaBars);
+  };
+
+  const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (drag && drag.pointerId === e.pointerId) {
+      dragRef.current = null;
+      setIsDragging(false);
+    }
+  };
+
+  const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      dragRef.current = null;
+      setIsDragging(false);
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartRef.current = {
+        dist: Math.hypot(dx, dy),
+        startBars: clampedBars,
+      };
+    }
+  };
+
+  const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchStartRef.current && onChangeVisibleBars) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 10 && pinchStartRef.current.dist > 10) {
+        const scale = pinchStartRef.current.dist / dist;
+        setBars(pinchStartRef.current.startBars * scale);
+      }
+    }
+  };
+
+  const handleTouchEnd = () => {
+    pinchStartRef.current = null;
+  };
+
+  const recent = candles.slice(panWindow.startIndex, panWindow.endIndex);
   const { closedCandles: closedRecent, formingCandle } = splitClosedAndFormingCandles(recent);
   const hasTrailingFormingBar =
-    Boolean(formingCandle) ||
-    (typeof closedCandleCount === 'number' && closedCandleCount < candles.length);
+    panWindow.isLive &&
+    (Boolean(formingCandle) ||
+      (typeof closedCandleCount === 'number' && closedCandleCount < candles.length));
   const maxClosedVisibleIdx = hasTrailingFormingBar ? recent.length - 2 : recent.length - 1;
   const isMarketClosed = marketOpen === false;
   const streak = calculateConsecutiveStreak(closedRecent);
   const lastCandle = recent[recent.length - 1];
 
   const width = 760;
-  const height = 264;
-  const padLeft = 14;
-  const padRight = 78;
-  const padTop = 38;
-  const padBottom = 42;
+  const height = 280;
+  const padLeft = 12;
+  const padRight = 76;
+  const padTop = 36;
+  const padBottom = 38;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
@@ -144,10 +312,16 @@ export function CandleVisualizer({
     if (c.high > maxPrice) maxPrice = c.high;
   }
 
-  const alignedPlots = plots.map((pl) => ({
-    ...pl,
-    values: pl.values.slice(-recent.length),
-  }));
+  const alignedPlots = plots.map((pl) => {
+    const baseStart = candles.length - pl.values.length;
+    return {
+      ...pl,
+      values: recent.map((_, vIdx) => {
+        const pIdx = panWindow.startIndex + vIdx - baseStart;
+        return pIdx >= 0 && pIdx < pl.values.length ? pl.values[pIdx] : null;
+      }),
+    };
+  });
 
   if (Number.isFinite(minPrice) && Number.isFinite(maxPrice)) {
     const candleMid = (minPrice + maxPrice) / 2;
@@ -174,14 +348,12 @@ export function CandleVisualizer({
 
   const toY = (price: number) => padTop + ((yMax - price) / ySpan) * plotH;
 
-  const slotCount = Math.max(recent.length, 16);
+  const slotCount = Math.max(recent.length, MIN_CHART_BARS);
   const slotWidth = plotW / slotCount;
-  const bodyWidth = Math.max(2.6, Math.min(14, slotWidth * 0.58));
+  const bodyWidth = Math.max(2.4, Math.min(28, slotWidth * 0.62));
 
   const gridLevels = [0, 0.33, 0.66, 1].map((t) => yMax - t * ySpan);
 
-  // Build broker-style chart markers strictly on CLOSED candles from the active strategy/script.
-  // Never mix legacy backend score_pro_v5 signals into QuadCode Lua / built-in strategy charts.
   const chartMarkers: ChartMarker[] = [];
   let hiddenOlderSignalsCount = 0;
   if (hasData) {
@@ -205,10 +377,12 @@ export function CandleVisualizer({
         } else if (sh.kind === 'signal' && sh.candleTo < firstVisibleTo) {
           hiddenOlderSignalsCount += 1;
         }
-      } else if (sh.barIndex >= 0 && sh.barIndex < recent.length) {
-        barIdx = sh.barIndex;
+      } else {
+        const shiftedIdx = sh.barIndex - panWindow.startIndex;
+        if (shiftedIdx >= 0 && shiftedIdx < recent.length) {
+          barIdx = shiftedIdx;
+        }
       }
-      // Strictly exclude any marker targeting the open/forming candle
       if (barIdx < 0 || barIdx > maxClosedVisibleIdx) continue;
 
       const labelText =
@@ -234,9 +408,9 @@ export function CandleVisualizer({
       const color =
         sh.color ||
         (sh.direction === 'CALL'
-          ? '#00FF88'
+          ? '#10B981'
           : sh.direction === 'PUT'
-            ? '#FF3355'
+            ? '#F43F5E'
             : sh.kind === 'result'
               ? '#38BDF8'
               : '#FBBF24');
@@ -254,9 +428,7 @@ export function CandleVisualizer({
       });
     }
 
-    // Only merge server signals directly onto the chart when using custom_backend strategy
-    // (QuadCode Lua, SMA100+MACD+RSI, and Velas Consecutivas already emit exact closed-candle shapes)
-    if (strategy === 'custom_backend') {
+    if (strategy === 'custom_backend' || strategy === 'consecutive_3') {
       const cleanAsset = asset.trim().toUpperCase();
       for (const sig of signals) {
         if (sig.asset.trim().toUpperCase() !== cleanAsset || sig.timeframe !== timeframe) {
@@ -305,7 +477,6 @@ export function CandleVisualizer({
     }
   }
 
-  // Sort markers so signals render closest to the candle wick, then patterns, then results
   const kindOrder: Record<ChartMarker['kind'], number> = {
     signal: 0,
     pattern: 1,
@@ -323,7 +494,6 @@ export function CandleVisualizer({
   const resultMarkerCount = chartMarkers.filter((m) => m.kind === 'result').length;
   const latestMarker = chartMarkers.length > 0 ? chartMarkers[chartMarkers.length - 1] : null;
 
-  // Compute per-bar vertical stacking offsets so markers never collide
   const aboveCountByBar = new Map<number, number>();
   const belowCountByBar = new Map<number, number>();
   const positionedMarkers = chartMarkers.map((marker) => {
@@ -333,128 +503,231 @@ export function CandleVisualizer({
     return { ...marker, stackLevel };
   });
 
-  const showAlertLegend = hasData;
-  const xLabelStep = recent.length > 70 ? 16 : recent.length > 45 ? 10 : 8;
+  const xLabelStep =
+    recent.length > 75 ? 16 : recent.length > 45 ? 10 : recent.length > 22 ? 5 : 2;
 
   return (
     <section
       aria-labelledby="candle-stream-title"
-      className="bg-[#111722] border border-slate-800/90 rounded-xl p-5"
+      className="bg-[#101520] border border-slate-800/80 rounded-2xl p-3.5 sm:p-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-        <div>
-          <h2 id="candle-stream-title" className="text-sm font-semibold text-slate-100">
-            Fluxo de Velas em Tempo Real (1s)
-          </h2>
-          <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-            {asset ? `${asset} · ${formatTimeframeShort(timeframe)} · ` : ''}
+      {/* Top Info Bar */}
+      <div className="flex flex-wrap items-start justify-between gap-2.5 mb-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h2 id="candle-stream-title" className="text-sm sm:text-base font-bold text-slate-100 truncate">
+              {asset || 'Gráfico de Velas'}
+            </h2>
+            {asset && (
+              <span className="font-mono text-xs font-semibold text-blue-300">
+                {formatTimeframeShort(timeframe)}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums truncate">
             {!asset
               ? 'Nenhum ativo selecionado'
               : recent.length > 0
-                ? `${recent.length} velas no gráfico${
+                ? `${recent.length} de ${clampedBars} velas${
                     totalLoadedCandles && totalLoadedCandles > recent.length
-                      ? ` (${totalLoadedCandles} em memória p/ EMA/SMA)`
+                      ? ` · ${totalLoadedCandles} em memória`
                       : ''
                   }`
-                : 'Sem velas recebidas'}
+                : 'Aguardando velas...'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {hasData && (
-            <div
-              role="group"
-              aria-label="Quantidade de velas no gráfico"
-              data-testid="chart-zoom-controls"
-              className="inline-flex items-center rounded-md bg-[#0B1019] border border-slate-800 p-0.5 font-mono text-[10px]"
-            >
-              {([36, 60, 100] as const).map((count) => (
-                <button
-                  key={count}
-                  type="button"
-                  onClick={() => setVisibleBars(count)}
-                  data-testid={`chart-zoom-${count}`}
-                  className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
-                    visibleBars === count
-                      ? 'bg-blue-600 text-white font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {count}v
-                </button>
-              ))}
-            </div>
-          )}
           {monitoring && (
             <span
               data-testid="chart-monitoring-clock"
-              title="Tempo ativo de monitoramento"
-              className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold px-2.5 py-0.5 rounded border bg-cyan-950/45 text-cyan-200 border-cyan-500/40 tabular-nums"
+              className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-sky-300 tabular-nums"
             >
-              <Clock className="w-3 h-3 text-cyan-400 shrink-0" aria-hidden="true" />
-              <span>Ativo {formatElapsedDuration(monitoringElapsedSec)}</span>
+              <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+              {formatElapsedDuration(monitoringElapsedSec)}
             </span>
           )}
 
           {monitoring && isMarketClosed ? (
             <span
               data-testid="chart-market-closed-badge"
-              className="font-mono text-[11px] font-bold px-2.5 py-0.5 rounded border bg-rose-500/20 text-rose-300 border-rose-500/45"
+              className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/40"
             >
-              MERCADO FECHADO
+              FECHADO
             </span>
           ) : (
             monitoring &&
             typeof secondsToClose === 'number' && (
               <span
                 data-testid="chart-countdown"
-                className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded border tabular-nums bg-[#0B1019] text-slate-200 border-slate-700"
+                className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md bg-[#070A10] text-slate-200 border border-slate-800 tabular-nums"
               >
-                Fecha em {formatCountdown(secondsToClose)}
+                {formatCountdown(secondsToClose)}
               </span>
             )
           )}
 
           {strategy === 'quadcode_script' ? (
-            <>
-              <span className="font-mono text-cyan-300 font-semibold">
-                {scriptName || 'Script QuadCode'}
-              </span>
-              {lastPattern && (
-                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                  Padrão: {lastPattern}
-                </span>
-              )}
-            </>
+            <span className="font-mono text-[11px] text-blue-300 font-semibold">
+              {scriptName || 'Script JS'}
+              {lastPattern ? ` · ${lastPattern}` : ''}
+            </span>
           ) : strategy === 'sma100_macd_rsi' ? (
-            <span className="font-mono text-amber-300 font-semibold">
+            <span className="font-mono text-[11px] text-amber-300 font-semibold">
               SMA 100 + MACD + RSI
             </span>
           ) : strategy === 'consecutive_candles' ? (
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-400">Sequência:</span>
-              <span
-                className={`font-mono font-semibold tabular-nums ${
-                  streak.direction === 'BULL'
-                    ? 'text-emerald-400'
-                    : streak.direction === 'BEAR'
-                      ? 'text-rose-400'
-                      : 'text-slate-400'
-                }`}
-              >
-                {streak.direction === 'BULL'
-                  ? `${streak.count}/${consecutiveThreshold} Alta`
+            <span
+              className={`font-mono text-[11px] font-semibold tabular-nums ${
+                streak.direction === 'BULL'
+                  ? 'text-emerald-400'
                   : streak.direction === 'BEAR'
-                    ? `${streak.count}/${consecutiveThreshold} Baixa`
-                    : `0/${consecutiveThreshold}`}
-              </span>
-            </div>
+                    ? 'text-rose-400'
+                    : 'text-slate-400'
+              }`}
+            >
+              {streak.direction === 'BULL'
+                ? `${streak.count}/${consecutiveThreshold} Alta`
+                : streak.direction === 'BEAR'
+                  ? `${streak.count}/${consecutiveThreshold} Baixa`
+                  : `0/${consecutiveThreshold}`}
+            </span>
+          ) : strategy === 'consecutive_3' ? (
+            <span className="font-mono text-[11px] text-amber-300 font-semibold">
+              Velas 3x (Backend)
+            </span>
+          ) : strategy === 'custom_backend' ? (
+            <span className="font-mono text-[11px] text-blue-300 font-semibold">
+              Score Pro V5 (Backend)
+            </span>
           ) : null}
         </div>
       </div>
 
+      {/* Free Dynamic Zoom Bar (10 to 100 candles — touch slider + buttons + wheel + pinch) */}
+      <div
+        role="group"
+        aria-label="Zoom livre do gráfico (10 a 100 velas)"
+        data-testid="chart-zoom-controls"
+        className="mb-3 flex items-center gap-2 rounded-xl bg-[#070A10] border border-slate-800/90 px-2.5 py-1.5"
+      >
+        <button
+          type="button"
+          onClick={() => setBars(clampedBars - 5)}
+          disabled={clampedBars <= MIN_CHART_BARS}
+          data-testid="chart-zoom-in-btn"
+          aria-label="Aumentar zoom (menos velas na tela)"
+          title="Aumentar zoom (menos velas)"
+          className="min-w-[40px] min-h-[40px] sm:min-w-[32px] sm:min-h-[32px] inline-flex items-center justify-center rounded-lg bg-[#101520] hover:bg-slate-800 border border-slate-800 text-slate-200 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+        >
+          <ZoomIn className="w-4 h-4" aria-hidden="true" />
+        </button>
+
+        <div className="flex-1 min-w-0 flex items-center gap-2.5 px-1">
+          <span className="hidden sm:inline font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
+            {MIN_CHART_BARS}
+          </span>
+          <input
+            type="range"
+            min={MIN_CHART_BARS}
+            max={MAX_CHART_BARS}
+            step={1}
+            value={clampedBars}
+            onChange={(e) => setBars(Number(e.target.value))}
+            aria-label="Quantidade de velas visíveis no gráfico"
+            data-testid="chart-zoom-slider"
+            className="w-full h-2 accent-blue-500 cursor-pointer"
+          />
+          <span className="hidden sm:inline font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
+            {MAX_CHART_BARS}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setBars(clampedBars + 5)}
+          disabled={clampedBars >= MAX_CHART_BARS}
+          data-testid="chart-zoom-out-btn"
+          aria-label="Diminuir zoom (mais velas na tela)"
+          title="Diminuir zoom (mais velas)"
+          className="min-w-[40px] min-h-[40px] sm:min-w-[32px] sm:min-h-[32px] inline-flex items-center justify-center rounded-lg bg-[#101520] hover:bg-slate-800 border border-slate-800 text-slate-200 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+        >
+          <ZoomOut className="w-4 h-4" aria-hidden="true" />
+        </button>
+
+        <span
+          data-testid="chart-zoom-readout"
+          className="font-mono text-xs font-semibold text-blue-300 tabular-nums min-w-[60px] text-right shrink-0"
+        >
+          {clampedBars} velas
+        </span>
+      </div>
+
+      {/* Horizontal History Pan Controls (walk inside loaded candle limit) */}
+      {hasData && (
+        <div
+          role="group"
+          aria-label="Navegar pelo histórico de velas carregadas"
+          data-testid="chart-pan-controls"
+          className="mb-3 flex items-center justify-between gap-2 rounded-xl bg-[#070A10] border border-slate-800/90 px-2.5 py-1.5"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => stepPan(panStep)}
+              disabled={!canPanLeft}
+              data-testid="chart-pan-left"
+              aria-label="Voltar no histórico do gráfico"
+              title="Voltar no histórico"
+              className="min-w-[38px] min-h-[38px] sm:min-w-[30px] sm:min-h-[30px] inline-flex items-center justify-center rounded-lg bg-[#101520] hover:bg-slate-800 border border-slate-800 text-slate-200 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+            >
+              <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => stepPan(-panStep)}
+              disabled={!canPanRight}
+              data-testid="chart-pan-right"
+              aria-label="Avançar no histórico do gráfico"
+              title="Avançar para velas mais recentes"
+              className="min-w-[38px] min-h-[38px] sm:min-w-[30px] sm:min-h-[30px] inline-flex items-center justify-center rounded-lg bg-[#101520] hover:bg-slate-800 border border-slate-800 text-slate-200 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+            >
+              <ChevronRight className="w-4 h-4" aria-hidden="true" />
+            </button>
+
+            <span
+              data-testid="chart-pan-readout"
+              className={`font-mono text-[11px] font-semibold tabular-nums truncate pl-1 ${
+                panWindow.isLive ? 'text-emerald-400' : 'text-amber-300'
+              }`}
+            >
+              {panWindow.isLive
+                ? panWindow.maxPanOffset > 0
+                  ? `Ao vivo · arraste (${candles.length}v)`
+                  : 'Ao vivo'
+                : `Histórico -${panWindow.clampedPanOffset}v (${formatTime(recent[0].to)}–${formatTime(
+                    recent[recent.length - 1].to,
+                  )})`}
+            </span>
+          </div>
+
+          {!panWindow.isLive && (
+            <button
+              type="button"
+              onClick={() => setPanOffset(0)}
+              data-testid="chart-pan-live"
+              className="min-h-[34px] sm:min-h-[28px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/45 text-[11px] font-mono font-bold text-emerald-300 transition-colors cursor-pointer shrink-0"
+            >
+              <Radio className="w-3 h-3" aria-hidden="true" />
+              Ao vivo
+            </button>
+          )}
+        </div>
+      )}
+
       {alignedPlots.length > 0 && hasData && (
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 mb-2 text-[11px] font-mono text-slate-400">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-2 text-[11px] font-mono text-slate-400">
           {alignedPlots.map((pl) => {
             const lastVal = [...pl.values].reverse().find((v) => typeof v === 'number');
             return (
@@ -474,30 +747,29 @@ export function CandleVisualizer({
         </div>
       )}
 
-      {showAlertLegend && (
+      {hasData && (
         <div
           data-testid="chart-script-alerts-bar"
-          className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-3 py-1.5 rounded-lg bg-[#0B1019] border border-slate-800/80 text-[11px] font-mono"
+          className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-3 py-1.5 rounded-xl bg-[#070A10] border border-slate-800/80 text-[11px] font-mono"
         >
-          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
-            <span className="text-slate-400 font-sans font-medium">Alertas no gráfico:</span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="inline-flex items-center gap-1 text-emerald-400 tabular-nums">
               <span aria-hidden="true">▲</span>
-              <span>CALL ({callMarkerCount})</span>
+              <span>CALL {callMarkerCount}</span>
             </span>
             <span className="inline-flex items-center gap-1 text-rose-400 tabular-nums">
               <span aria-hidden="true">▼</span>
-              <span>PUT ({putMarkerCount})</span>
+              <span>PUT {putMarkerCount}</span>
             </span>
             {patternMarkerCount > 0 && (
               <span className="inline-flex items-center gap-1 text-amber-300 tabular-nums">
                 <span aria-hidden="true">◆</span>
-                <span>Padrões ({patternMarkerCount})</span>
+                <span>{patternMarkerCount}</span>
               </span>
             )}
             {resultMarkerCount > 0 && (
               <span className="inline-flex items-center gap-1 text-sky-300 tabular-nums">
-                <span>WIN/LOSS/EMP ({resultMarkerCount})</span>
+                <span>W/L {resultMarkerCount}</span>
               </span>
             )}
           </div>
@@ -506,10 +778,7 @@ export function CandleVisualizer({
             {latestMarker ? (
               <span>
                 Último:{' '}
-                <strong
-                  style={{ color: latestMarker.color }}
-                  className="font-semibold"
-                >
+                <strong style={{ color: latestMarker.color }} className="font-semibold">
                   {latestMarker.label}
                 </strong>{' '}
                 ({formatTime(recent[latestMarker.barIndex].to)})
@@ -517,13 +786,13 @@ export function CandleVisualizer({
             ) : hiddenOlderSignalsCount > 0 ? (
               <button
                 type="button"
-                onClick={() => setVisibleBars(100)}
-                className="text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
+                onClick={() => setBars(MAX_CHART_BARS)}
+                className="text-blue-400 hover:text-blue-300 underline cursor-pointer"
               >
-                +{hiddenOlderSignalsCount} alerta(s) no histórico (ver 100v)
+                +{hiddenOlderSignalsCount} alerta(s) (ver 100v)
               </button>
             ) : (
-              <span>Aguardando gatilho nas velas visíveis</span>
+              <span>Sem sinal nas velas visíveis</span>
             )}
           </div>
         </div>
@@ -533,12 +802,12 @@ export function CandleVisualizer({
         <div
           role="alert"
           data-testid="chart-closed-banner"
-          className="mb-3 rounded-lg bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-200 leading-relaxed"
+          className="mb-3 rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-200 leading-relaxed"
         >
-          <strong>Mercado fechado ou indisponível para {asset}:</strong>{' '}
+          <strong>Mercado fechado ({asset}):</strong>{' '}
           {assetError
-            ? `${assetError} Os demais ativos monitorados continuam atualizando normalmente.`
-            : 'o gráfico exibe apenas o último histórico congelado e não está atualizando ao vivo. Nenhum sinal ou ordem será disparado até a abertura oficial do mercado.'}
+            ? `${assetError} Os demais ativos continuam normalmente.`
+            : 'histórico congelado até a abertura oficial do mercado.'}
         </div>
       )}
 
@@ -546,7 +815,7 @@ export function CandleVisualizer({
         <div
           role="alert"
           data-testid="chart-error-banner"
-          className="mb-3 rounded-lg bg-amber-500/15 border border-amber-500/40 px-3 py-2 text-xs text-amber-200 leading-relaxed"
+          className="mb-3 rounded-xl bg-amber-500/15 border border-amber-500/40 px-3 py-2 text-xs text-amber-200 leading-relaxed"
         >
           <strong>Alerta em {asset}:</strong> {assetError}
         </div>
@@ -555,27 +824,27 @@ export function CandleVisualizer({
       {!hasData ? (
         <div
           data-testid="chart-empty-state"
-          className="h-[264px] rounded-lg bg-[#0B1019] border border-slate-800/70 flex flex-col items-center justify-center text-center px-4"
+          className="h-[260px] sm:h-[280px] rounded-xl bg-[#070A10] border border-slate-800/80 flex flex-col items-center justify-center text-center px-4"
         >
-          <p className="text-sm font-medium text-slate-300">
+          <p className="text-sm font-semibold text-slate-200">
             {!asset
-              ? 'Nenhum ativo adicionado'
+              ? 'Nenhum ativo selecionado'
               : assetError
                 ? `Sem velas disponíveis para ${asset}`
                 : canSyncAssetOnServer
-                  ? `Sem fluxo individual de ${asset} no servidor externo`
+                  ? `Sem fluxo individual de ${asset}`
                   : monitoring
-                    ? `Aguardando velas de ${asset}...`
+                    ? `Carregando velas de ${asset}...`
                     : 'Monitoramento pausado'}
           </p>
-          <p className="text-xs text-slate-500 mt-1 max-w-md">
+          <p className="text-xs text-slate-400 mt-1.5 max-w-sm leading-relaxed">
             {!asset
-              ? 'Adicione um ou mais ativos no painel Monitor à esquerda para visualizar o gráfico de velas.'
+              ? 'Adicione ativos na aba Ativos ou Estratégia para acompanhar o gráfico em tempo real.'
               : assetError
-                ? `${assetError} Selecione outro ativo na grade acima ou substitua este ativo no painel Monitor.`
+                ? `${assetError} Selecione outro ativo na grade.`
                 : canSyncAssetOnServer
-                  ? `O servidor externo está transmitindo apenas um ativo por vez. Os dados foram isolados para não clonar outro ativo em ${asset}.`
-                  : 'Conecte-se e clique em Iniciar para acompanhar as velas OHLC, indicadores e alertas em tempo real.'}
+                  ? `O servidor está focado em outro ativo. Clique abaixo para sincronizar ${asset}.`
+                  : 'Conecte sua conta (ou use Simulação) e toque em Iniciar para abrir o gráfico ao vivo.'}
           </p>
           {canSyncAssetOnServer && onSyncAssetOnServer && asset && (
             <button
@@ -583,23 +852,40 @@ export function CandleVisualizer({
               disabled={syncingAsset}
               onClick={onSyncAssetOnServer}
               data-testid="sync-asset-on-server-btn"
-              className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-white transition-colors cursor-pointer"
+              className="mt-3 min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${syncingAsset ? 'animate-spin' : ''}`}
                 aria-hidden="true"
               />
-              {syncingAsset ? 'Sincronizando...' : `Sincronizar ${asset} no servidor`}
+              {syncingAsset ? 'Sincronizando...' : `Sincronizar ${asset}`}
             </button>
           )}
         </div>
       ) : (
-        <div className="rounded-lg bg-[#0B1019] border border-slate-800/70 overflow-hidden">
+        <div
+          onWheel={handleWheelZoom}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          data-testid="chart-viewport"
+          className={`rounded-xl bg-[#070A10] border border-slate-800/80 overflow-hidden touch-pan-y select-none ${
+            panWindow.maxPanOffset > 0
+              ? isDragging
+                ? 'cursor-grabbing'
+                : 'cursor-grab'
+              : ''
+          }`}
+        >
           <svg
             viewBox={`0 0 ${width} ${height}`}
             role="img"
-            aria-label={`Gráfico de velas recentes de ${asset}`}
-            className="w-full h-[264px] block"
+            aria-label={`Gráfico de ${recent.length} velas de ${asset}`}
+            className="w-full h-auto sm:h-[290px] block"
           >
             {gridLevels.map((price, idx) => {
               const y = toY(price);
@@ -610,7 +896,7 @@ export function CandleVisualizer({
                     x2={width - padRight}
                     y1={y}
                     y2={y}
-                    stroke="#1E293B"
+                    stroke="#172033"
                     strokeDasharray="3 4"
                     strokeWidth="1"
                   />
@@ -634,7 +920,7 @@ export function CandleVisualizer({
                 y1={toY(lastCandle.close)}
                 y2={toY(lastCandle.close)}
                 stroke={getCandleDirection(lastCandle) === 'BEAR' ? '#F43F5E' : '#10B981'}
-                strokeOpacity="0.35"
+                strokeOpacity="0.4"
                 strokeDasharray="2 3"
                 strokeWidth="1"
               />
@@ -643,7 +929,7 @@ export function CandleVisualizer({
             {recent.map((candle, index) => {
               const dir = getCandleDirection(candle);
               const color =
-                dir === 'BULL' ? '#10B981' : dir === 'BEAR' ? '#EF4444' : '#94A3B8';
+                dir === 'BULL' ? '#10B981' : dir === 'BEAR' ? '#F43F5E' : '#94A3B8';
 
               const xCenter = padLeft + (index + 0.5) * slotWidth;
               const yHigh = toY(candle.high);
@@ -661,15 +947,15 @@ export function CandleVisualizer({
                     y1={yHigh}
                     y2={yLow}
                     stroke={color}
-                    strokeWidth="1.4"
-                    strokeOpacity="0.85"
+                    strokeWidth={clampedBars <= 24 ? '1.8' : '1.3'}
+                    strokeOpacity="0.9"
                   />
                   <rect
                     x={xCenter - bodyWidth / 2}
                     y={rectY}
                     width={bodyWidth}
                     height={rectH}
-                    rx="1.2"
+                    rx={clampedBars <= 25 ? '2' : '1.2'}
                     fill={color}
                   />
                   {(index === 0 || index === recent.length - 1 || index % xLabelStep === 0) && (
@@ -677,7 +963,7 @@ export function CandleVisualizer({
                       x={xCenter}
                       y={height - 6}
                       textAnchor="middle"
-                      fill="#475569"
+                      fill="#64748B"
                       fontSize="9"
                       fontFamily="JetBrains Mono, monospace"
                     >
@@ -713,7 +999,7 @@ export function CandleVisualizer({
                   d={pathD.trim()}
                   fill="none"
                   stroke={pl.color}
-                  strokeWidth={Math.min(2.5, Math.max(1.1, pl.width * 0.85))}
+                  strokeWidth={Math.min(2.5, Math.max(1.2, pl.width * 0.9))}
                   strokeOpacity="0.9"
                   strokeLinejoin="round"
                   strokeLinecap="round"
@@ -721,7 +1007,6 @@ export function CandleVisualizer({
               );
             })}
 
-            {/* Broker-style Script & Signal Alerts Overlay */}
             {positionedMarkers.map((marker) => {
               const candle = recent[marker.barIndex];
               if (!candle) return null;
@@ -754,7 +1039,7 @@ export function CandleVisualizer({
                     <polygon
                       points={arrowPoints}
                       fill={marker.color}
-                      stroke="#090D14"
+                      stroke="#070A10"
                       strokeWidth="1"
                     />
                     <rect
@@ -763,8 +1048,8 @@ export function CandleVisualizer({
                       width={badgeW}
                       height={12}
                       rx="3"
-                      fill="#090D14"
-                      fillOpacity="0.92"
+                      fill="#070A10"
+                      fillOpacity="0.94"
                       stroke={marker.color}
                       strokeWidth="0.9"
                     />
@@ -822,7 +1107,6 @@ export function CandleVisualizer({
                 );
               }
 
-              // Pattern marker (e.g., ENG, MRT, PIN, EST)
               const isBelow = marker.placement === 'below';
               const diamondY = isBelow
                 ? Math.min(height - 26, yLow + 6 + stackOffset)
@@ -839,7 +1123,7 @@ export function CandleVisualizer({
                   <polygon
                     points={diamondPoints}
                     fill={marker.color}
-                    stroke="#090D14"
+                    stroke="#070A10"
                     strokeWidth="0.8"
                   />
                   <rect
@@ -848,8 +1132,8 @@ export function CandleVisualizer({
                     width={tagW}
                     height={11}
                     rx="2.5"
-                    fill="#090D14"
-                    fillOpacity="0.9"
+                    fill="#070A10"
+                    fillOpacity="0.92"
                     stroke={marker.color}
                     strokeOpacity="0.85"
                     strokeWidth="0.8"
@@ -875,15 +1159,15 @@ export function CandleVisualizer({
       {hasData && conditionsSummary && (
         <div
           data-testid="chart-conditions-summary"
-          className="mt-4 rounded-lg bg-[#0B1019] border border-slate-800/90 p-3.5"
+          className="mt-3.5 rounded-xl bg-[#070A10] border border-slate-800/80 p-3"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/70">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-xs font-semibold text-slate-200">
-                Critérios na Última Vela Fechada
+                Última Vela Fechada
               </h3>
               <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                {formatTime(conditionsSummary.candleTo)} · Vela{' '}
+                {formatTime(conditionsSummary.candleTo)} ·{' '}
                 <strong
                   className={
                     conditionsSummary.candleDirection === 'BULL'
@@ -902,51 +1186,46 @@ export function CandleVisualizer({
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-[11px] text-slate-400">
-                {conditionsSummary.strategyLabel}
+            {conditionsSummary.signalDirection === 'CALL' ? (
+              <span
+                data-testid="conditions-verdict"
+                className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+              >
+                CALL ({conditionsSummary.callMetCount}/{conditionsSummary.callTotalCount})
               </span>
-              {conditionsSummary.signalDirection === 'CALL' ? (
-                <span
-                  data-testid="conditions-verdict"
-                  className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                >
-                  CALL CONFIRMADO ({conditionsSummary.callMetCount}/{conditionsSummary.callTotalCount})
-                </span>
-              ) : conditionsSummary.signalDirection === 'PUT' ? (
-                <span
-                  data-testid="conditions-verdict"
-                  className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                >
-                  PUT CONFIRMADO ({conditionsSummary.putMetCount}/{conditionsSummary.putTotalCount})
-                </span>
-              ) : (
-                <span
-                  data-testid="conditions-verdict"
-                  className="font-mono text-[11px] font-medium px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700"
-                >
-                  Sem sinal · CALL {conditionsSummary.callMetCount}/{conditionsSummary.callTotalCount} · PUT{' '}
-                  {conditionsSummary.putMetCount}/{conditionsSummary.putTotalCount}
-                </span>
-              )}
-            </div>
+            ) : conditionsSummary.signalDirection === 'PUT' ? (
+              <span
+                data-testid="conditions-verdict"
+                className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/40"
+              >
+                PUT ({conditionsSummary.putMetCount}/{conditionsSummary.putTotalCount})
+              </span>
+            ) : (
+              <span
+                data-testid="conditions-verdict"
+                className="font-mono text-[11px] text-slate-400 tabular-nums"
+              >
+                CALL {conditionsSummary.callMetCount}/{conditionsSummary.callTotalCount} · PUT{' '}
+                {conditionsSummary.putMetCount}/{conditionsSummary.putTotalCount}
+              </span>
+            )}
           </div>
 
           {conditionsSummary.sharedConditions.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap gap-1.5">
+            <div className="mt-2 flex flex-wrap gap-1.5">
               {conditionsSummary.sharedConditions.map((item: StrategyConditionItem) => (
                 <span
                   key={item.id}
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] ${
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] ${
                     item.met
                       ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                      : 'bg-slate-900/70 border-slate-800 text-slate-400'
+                      : 'bg-[#101520] border-slate-800 text-slate-400'
                   }`}
                 >
                   {item.met ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
                   ) : (
-                    <XCircle className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                    <XCircle className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
                   )}
                   <span>{item.label}</span>
                   {item.detail && (
@@ -957,21 +1236,20 @@ export function CandleVisualizer({
             </div>
           )}
 
-          <div className="mt-2.5 grid grid-cols-1 md:grid-cols-2 gap-3">
-            {/* CALL checklist */}
+          <div className="mt-2.5 grid grid-cols-1 md:grid-cols-2 gap-2.5">
             <div
-              className={`rounded-lg border p-2.5 ${
+              className={`rounded-xl border p-2.5 ${
                 conditionsSummary.signalDirection === 'CALL'
                   ? 'bg-emerald-950/25 border-emerald-500/40'
-                  : 'bg-[#111722]/70 border-slate-800/80'
+                  : 'bg-[#101520]/80 border-slate-800/80'
               }`}
             >
               <div className="flex items-center justify-between mb-1.5">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-emerald-400">
-                  Condições CALL
+                  CALL
                 </span>
                 <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  {conditionsSummary.callMetCount}/{conditionsSummary.callTotalCount} atendidas
+                  {conditionsSummary.callMetCount}/{conditionsSummary.callTotalCount}
                 </span>
               </div>
               <ul className="space-y-1">
@@ -984,15 +1262,9 @@ export function CandleVisualizer({
                   >
                     <span className="inline-flex items-start gap-1.5 min-w-0">
                       {item.met ? (
-                        <CheckCircle2
-                          className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                       ) : (
-                        <XCircle
-                          className="w-3.5 h-3.5 text-slate-600 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
+                        <XCircle className="w-3.5 h-3.5 text-slate-600 shrink-0 mt-0.5" aria-hidden="true" />
                       )}
                       <span className="truncate">{item.label}</span>
                     </span>
@@ -1006,20 +1278,19 @@ export function CandleVisualizer({
               </ul>
             </div>
 
-            {/* PUT checklist */}
             <div
-              className={`rounded-lg border p-2.5 ${
+              className={`rounded-xl border p-2.5 ${
                 conditionsSummary.signalDirection === 'PUT'
                   ? 'bg-rose-950/25 border-rose-500/40'
-                  : 'bg-[#111722]/70 border-slate-800/80'
+                  : 'bg-[#101520]/80 border-slate-800/80'
               }`}
             >
               <div className="flex items-center justify-between mb-1.5">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-rose-400">
-                  Condições PUT
+                  PUT
                 </span>
                 <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  {conditionsSummary.putMetCount}/{conditionsSummary.putTotalCount} atendidas
+                  {conditionsSummary.putMetCount}/{conditionsSummary.putTotalCount}
                 </span>
               </div>
               <ul className="space-y-1">
@@ -1032,15 +1303,9 @@ export function CandleVisualizer({
                   >
                     <span className="inline-flex items-start gap-1.5 min-w-0">
                       {item.met ? (
-                        <CheckCircle2
-                          className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
                       ) : (
-                        <XCircle
-                          className="w-3.5 h-3.5 text-slate-600 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
+                        <XCircle className="w-3.5 h-3.5 text-slate-600 shrink-0 mt-0.5" aria-hidden="true" />
                       )}
                       <span className="truncate">{item.label}</span>
                     </span>

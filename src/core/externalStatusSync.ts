@@ -11,10 +11,10 @@ import type {
   StatusResponse,
 } from '../types.ts';
 import {
-  evaluateQuadCodeScript,
   extractLiveScriptSignal,
   type LiveScriptSignalMatch,
 } from './quadcodeEngine.ts';
+import { evaluateStrategyScript } from './jsScriptEngine.ts';
 import {
   buildConsecutiveConditionsSummary,
   evaluateConsecutiveStrategy,
@@ -516,8 +516,9 @@ export function evaluateSlotFromCandles(
       };
     }
 
-    const evalRes = evaluateQuadCodeScript(activeScript.code, candles, {
+    const evalRes = evaluateStrategyScript(activeScript.code, candles, {
       closedBarCount: closedCount,
+      language: activeScript.language,
     });
     if (!evalRes.ok) {
       return {
@@ -529,7 +530,7 @@ export function evaluateSlotFromCandles(
         lastPattern: null,
         lastSignal: null,
         liveTrigger: null,
-        error: evalRes.error || 'Erro ao executar script QuadCode Lua.',
+        error: evalRes.error || 'Erro ao executar script JavaScript.',
         overlayLineCount: 0,
         visibleShapeCount: 0,
         totalShapeCount: 0,

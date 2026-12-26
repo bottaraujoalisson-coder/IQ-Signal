@@ -1,8 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Candle } from '../types.ts';
-import { CONFLUENCIA_TOTAL_V3_CODE, EMA_RSI_CROSS_SCRIPT_CODE } from './defaultScripts.ts';
 import { evaluateQuadCodeScript, extractLiveScriptSignal } from './quadcodeEngine.ts';
+
+const SAMPLE_LUA_CONFLUENCIA = `instrument {
+    name = "Confluencia Total V3 (Lua)",
+    short_name = "CONFLUENCIA LUA",
+    overlay = true
+}
+input_group {
+    "Params",
+    ema_fast = input (21, "EMA 21", input.integer, 5, 100, 1),
+    ema_mid  = input (50, "EMA 50", input.integer, 10, 200, 1),
+    ema_slow = input (200, "EMA 200", input.integer, 50, 500, 1)
+}
+ema21 = ema(close, ema_fast)
+ema50 = ema(close, ema_mid)
+ema200 = ema(close, ema_slow)
+plot(ema21, "EMA 21", "#00E5FF", 2)
+plot(ema50, "EMA 50", "#FFD700", 2)
+plot(ema200, "EMA 200", "#FFFFFF", 2)
+plot_shape(ema21 ~= nil and ema50 ~= nil and ema21 > ema50 and close > open, "CALL", shape_style.arrowup, shape_size.large, "#00FF88", shape_location.belowbar, 0, "CALL", "#00FF88")
+`;
+
+const SAMPLE_LUA_EMA_RSI = `instrument {
+    name = "Cruzamento EMA + RSI (Lua)",
+    short_name = "EMA+RSI LUA",
+    overlay = true
+}
+ef = ema(close, 9)
+es = ema(close, 21)
+r  = rsi(close, 14)
+plot(ef, "EMA Rapida", "#00E5FF", 2)
+plot(es, "EMA Lenta", "#FFD700", 2)
+sinal_call = ef ~= nil and es ~= nil and ef > es and ef[1] <= es[1] and r >= 45 and r <= 75
+sinal_put  = ef ~= nil and es ~= nil and ef < es and ef[1] >= es[1] and r <= 55 and r >= 25
+plot_shape(sinal_call, "CALL", shape_style.arrowup, shape_size.large, "#00FF88", shape_location.belowbar, 0, "CALL", "#00FF88")
+plot_shape(sinal_put, "PUT", shape_style.arrowdown, shape_size.large, "#FF3355", shape_location.abovebar, 0, "PUT", "#FF3355")
+`;
 
 function buildTrendingCandles(count: number): Candle[] {
   const candles: Candle[] = [];
@@ -28,16 +63,16 @@ function buildTrendingCandles(count: number): Candle[] {
   return candles;
 }
 
-test('QuadCode engine parses and executes Confluencia Total V3 (Coesa) end-to-end with zero errors', () => {
+test('QuadCode Lua fallback parses and executes legacy Lua script with EMA 200', () => {
   const candles = buildTrendingCandles(260);
-  const res = evaluateQuadCodeScript(CONFLUENCIA_TOTAL_V3_CODE, candles);
+  const res = evaluateQuadCodeScript(SAMPLE_LUA_CONFLUENCIA, candles);
 
   assert.equal(res.ok, true, res.error);
-  assert.equal(res.instrumentName, 'Confluencia Total V3 (Coesa)');
-  assert.equal(res.shortName, 'CONFLUENCIA V3');
-  assert.ok(res.inputCount >= 20, `Expected >= 20 parsed inputs, got ${res.inputCount}`);
+  assert.equal(res.instrumentName, 'Confluencia Total V3 (Lua)');
+  assert.equal(res.shortName, 'CONFLUENCIA LUA');
+  assert.ok(res.inputCount >= 3);
   assert.equal(res.summary.barsEvaluated, 260);
-  assert.ok(res.plots.length >= 5, `Expected >= 5 overlay plots, got ${res.plots.length}`);
+  assert.ok(res.plots.length >= 3);
 
   const ema200 = res.plots.find((p) => p.name === 'EMA 200');
   assert.ok(ema200, 'Expected EMA 200 plot line');
@@ -65,7 +100,7 @@ test('QuadCode engine triggers CALL and PUT signals automatically via plot_shape
     price = close;
   }
 
-  const res = evaluateQuadCodeScript(EMA_RSI_CROSS_SCRIPT_CODE, candles);
+  const res = evaluateQuadCodeScript(SAMPLE_LUA_EMA_RSI, candles);
   assert.equal(res.ok, true, res.error);
   assert.ok(res.summary.totalCalls >= 1, 'Expected at least 1 CALL signal on bullish EMA cross');
   assert.ok(res.summary.totalPuts >= 1, 'Expected at least 1 PUT signal on bearish EMA cross');

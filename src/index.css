@@ -10,6 +10,14 @@
   html {
     color-scheme: dark;
     font-family: var(--font-sans);
+    background-color: #070a10;
+    color: #f1f5f9;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: #070a10;
+    overflow-x: hidden;
   }
 
   h1, h2, h3, h4 {
@@ -21,19 +29,23 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle dark scrollbar for logs and signal table */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Subtle dark scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0d121c;
+  background: #070a10;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #243044;
-  border-radius: 3px;
+  background: #1e293b;
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {

@@ -137,8 +137,8 @@ test('evaluateSlotFromCandles runs untouched Confluencia Total V3 on 310 Flask c
 
   const afterLastTo = candles[candles.length - 1].to + 10;
   const res = evaluateSlotFromCandles(slot, candles, DEFAULT_SCRIPTS, 36, afterLastTo);
-  assert.equal(res.error, null, `Unexpected Lua error: ${res.error}`);
-  assert.equal(res.scriptName, 'CONFLUENCIA V3');
+  assert.equal(res.error, null, `Unexpected script error: ${res.error}`);
+  assert.equal(res.scriptName, 'CONFLUENCIA JS');
   assert.equal(res.overlayLineCount, 5, 'Expected all 5 Confluencia V3 overlay lines');
   assert.equal(res.closedCandleCount, 310);
   assert.ok(res.conditionsSummary, 'Confluencia V3 must produce closed-candle conditionsSummary');
@@ -167,8 +167,8 @@ test('evaluateSlotFromCandles runs untouched Confluencia Total V3 on 310 Flask c
   assert.equal(resForming.closedCandleCount, 309);
   assert.equal(resForming.shapes.some((s) => s.barIndex === 35), false, 'No marker may paint on open forming candle');
 
-  // Verify the untouched script string still matches expected instrument header
-  assert.match(CONFLUENCIA_TOTAL_V3_CODE, /Confluencia Total V3 \(Coesa\)/);
+  // Verify the default JS script string still matches expected instrument header
+  assert.match(CONFLUENCIA_TOTAL_V3_CODE, /Confluência Total V3 \(JS\)/);
 });
 
 test('evaluateSlotFromCandles surfaces CALL, PUT, WIN, LOSS, and EMP shapes for chart rendering', () => {

@@ -1,19 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { Play, Pause, Plug } from 'lucide-react';
 import { AccountModeModal } from './components/AccountModeModal';
 import { CandleVisualizer } from './components/CandleVisualizer';
 import { ConnectionPanel, type ConnectionFormValues } from './components/ConnectionPanel';
 import { Header } from './components/Header';
 import { KpiCards } from './components/KpiCards';
 import { LogConsole } from './components/LogConsole';
+import { MobileBottomNav, type MobileNavTab } from './components/MobileBottomNav';
 import { MonitorPanel } from './components/MonitorPanel';
 import { MultiAssetStrip } from './components/MultiAssetStrip';
 import { ScriptManagerModal } from './components/ScriptManagerModal';
 import { SignalsTable } from './components/SignalsTable';
-import { ApiRequestError, backendApi } from './core/apiClient';
+import {
+  ApiRequestError,
+  backendApi,
+  mapStrategyForBackendStart,
+} from './core/apiClient';
 import {
   buildSimulatedAssetCatalog,
+  ensureOtcSymbol,
+  isOtcAsset,
+  mergeOtcCatalogWithUniverse,
   selectTop10VolatileBestRated,
 } from './core/assetCatalog';
+import {
+  filterSessionSignals,
+  getActiveRunningOrdersByAsset,
+  resolveMaxMonitorSlots,
+} from './core/chartNavigation';
 import { DEFAULT_SCRIPTS } from './core/defaultScripts';
 import {
   buildCandlesSignature,
@@ -29,7 +44,7 @@ import {
   validateAssetCandlesResponse,
   type SlotIndicatorEvaluation,
 } from './core/externalStatusSync';
-import { evaluateQuadCodeScript } from './core/quadcodeEngine';
+import { evaluateStrategyScript } from './core/jsScriptEngine';
 import {
   generateSyntheticCandles,
   isSimulatedMarketOpen,
@@ -46,7 +61,18 @@ import {
   normalizeBackendUrl,
   splitClosedAndFormingCandles,
 } from './core/strategy';
+import { auth } from './firebase';
 import {
+  clampChartBars,
+  deleteUserScriptFromCloud,
+  loadUserVaultAndScripts,
+  saveUserScriptToCloud,
+  saveUserVault,
+  signInWithGoogle,
+  signOutFirebase,
+} from './services/firebaseStorage';
+import {
+  DEFAULT_CHART_BARS,
   MAX_MONITOR_SLOTS,
   type AccountMode,
   type AppMode,
@@ -63,14 +89,28 @@ import {
   type QuadCodeScriptDefinition,
   type SignalItem,
   type StatusResponse,
+  type StrategyType,
+  type TimeframeSeconds,
 } from './types';
 
 const SIMULATION_POLL_INTERVAL_MS = 1000;
 const BACKEND_POLL_INTERVAL_MS = 2000;
 const BACKEND_POLL_TIMEOUT_MS = 8000;
-const SCRIPTS_STORAGE_KEY = 'iq_signal_monitor_scripts_v1';
+const SCRIPTS_STORAGE_KEY = 'iq_signal_monitor_scripts_v2_js';
 const SLOTS_STORAGE_KEY = 'iq_signal_monitor_slots_v3';
 const AUTO_TOP10_STORAGE_KEY = 'iq_signal_monitor_auto_top10_v1';
+const CHART_BARS_STORAGE_KEY = 'iq_signal_monitor_chart_bars_v1';
+
+function loadSavedChartBars(): number {
+  if (typeof window === 'undefined') return DEFAULT_CHART_BARS;
+  try {
+    const raw = window.localStorage.getItem(CHART_BARS_STORAGE_KEY);
+    if (!raw) return DEFAULT_CHART_BARS;
+    return clampChartBars(Number(raw));
+  } catch {
+    return DEFAULT_CHART_BARS;
+  }
+}
 
 function nowTimeString(): string {
   return new Date().toLocaleTimeString('pt-BR', {
@@ -144,7 +184,7 @@ function loadSavedSlots(initialCatalog: AvailableAssetItem[], autoTop10: boolean
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed)) {
-        const valid = parsed
+        const validAll = parsed
           .slice(0, MAX_MONITOR_SLOTS)
           .filter(
             (item): item is MonitorSlotConfig =>
@@ -154,18 +194,25 @@ function loadSavedSlots(initialCatalog: AvailableAssetItem[], autoTop10: boolean
               typeof (item as MonitorSlotConfig).asset === 'string' &&
               (item as MonitorSlotConfig).asset.trim().length > 0,
           );
-        if (valid.length > 0 || !autoTop10) {
-          return valid;
+        const validOtc = validAll.filter((item) => isOtcAsset(item.asset));
+        const hadNonOtc = validAll.length > validOtc.length;
+        const isLegacyAutoTop20 =
+          autoTop10 &&
+          validOtc.length > 0 &&
+          validOtc.length <= 20 &&
+          validOtc.every((item) => item.id.startsWith('slot-top-'));
+        if (!hadNonOtc && !isLegacyAutoTop20 && (validOtc.length > 0 || !autoTop10)) {
+          return validOtc;
         }
       }
     }
   } catch {
-    // Fall through to auto Top 10
+    // Fall through to auto Top 40 OTC
   }
 
-  if (!autoTop10) return [];
-  const top10 = selectTop10VolatileBestRated(initialCatalog, MAX_MONITOR_SLOTS);
-  return buildSlotsFromAssets(top10, DEFAULT_SCRIPTS[0].id);
+  const topOtc = selectTop10VolatileBestRated(initialCatalog, MAX_MONITOR_SLOTS);
+  if (!autoTop10 && topOtc.length === 0) return [];
+  return buildSlotsFromAssets(topOtc, DEFAULT_SCRIPTS[0].id);
 }
 
 export default function App() {
@@ -198,6 +245,7 @@ export default function App() {
   );
   const [catalogSource, setCatalogSource] = useState<'live_iq' | 'catalog'>('catalog');
   const [loadingAssets, setLoadingAssets] = useState(false);
+  const [maxMonitorSlots, setMaxMonitorSlots] = useState<number>(MAX_MONITOR_SLOTS);
 
   // Account Mode (always starts in PRACTICE) & Balance / Risk Metrics
   const [accountMode, setAccountMode] = useState<AccountMode>('PRACTICE');
@@ -244,19 +292,57 @@ export default function App() {
   };
 
   const [scripts, setScripts] = useState<QuadCodeScriptDefinition[]>(() => loadSavedScripts());
-  const [slots, setSlots] = useState<MonitorSlotConfig[]>(() =>
-    loadSavedSlots(initialCatalogRef.current ?? [], loadAutoTop10Pref()),
-  );
+  const [slots, setSlots] = useState<MonitorSlotConfig[]>(() => {
+    const loaded = loadSavedSlots(initialCatalogRef.current ?? [], loadAutoTop10Pref());
+    const baseTf = loaded[0]?.timeframe ?? 60;
+    const baseStrat = loaded[0]?.strategy ?? 'quadcode_script';
+    const baseScript = loaded[0]?.scriptId ?? DEFAULT_SCRIPTS[0].id;
+    const baseCons = loaded[0]?.consecutiveCandles ?? 3;
+    return loaded.map((s) => ({
+      ...s,
+      timeframe: baseTf,
+      strategy: baseStrat,
+      scriptId: baseScript,
+      consecutiveCandles: baseCons,
+    }));
+  });
   const [selectedSlotId, setSelectedSlotId] = useState<string>(() => {
     const initial = loadSavedSlots(initialCatalogRef.current ?? [], loadAutoTop10Pref());
     return initial[0]?.id ?? '';
   });
+
+  // Global Standardized Strategy & Timeframe (ALWAYS applied uniformly across ALL slots)
+  const [globalTimeframe, setGlobalTimeframe] = useState<TimeframeSeconds>(() => slots[0]?.timeframe ?? 60);
+  const [globalStrategy, setGlobalStrategy] = useState<StrategyType>(
+    () => slots[0]?.strategy ?? 'quadcode_script',
+  );
+  const [globalScriptId, setGlobalScriptId] = useState<string>(
+    () => slots[0]?.scriptId ?? DEFAULT_SCRIPTS[0].id,
+  );
+  const [globalConsecutiveCandles, setGlobalConsecutiveCandles] = useState<number>(
+    () => slots[0]?.consecutiveCandles ?? 3,
+  );
+
+  // Free Chart Zoom (10 to 100 candles) & Mobile Bottom Navigation
+  const [chartVisibleBars, setChartVisibleBars] = useState<number>(() => loadSavedChartBars());
+  const [activeMobileTab, setActiveMobileTab] = useState<MobileNavTab>('chart');
+
+  // Firebase Auth & Cloud Vault state
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthLoading, setFirebaseAuthLoading] = useState<boolean>(false);
+  const [firebaseSyncStatus, setFirebaseSyncStatus] = useState<
+    'idle' | 'loading' | 'saving' | 'saved' | 'error'
+  >('idle');
+  const [firebaseSyncMessage, setFirebaseSyncMessage] = useState<string | null>(null);
+
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
   const [scriptModalInitialId, setScriptModalInitialId] = useState<string>(DEFAULT_SCRIPTS[0].id);
 
   const [slotStatuses, setSlotStatuses] = useState<Record<string, MonitorSlotStatus>>({});
   const [externalSingleAssetOnly, setExternalSingleAssetOnly] = useState(false);
   const [signals, setSignals] = useState<SignalItem[]>([]);
+  const [historySessionStartedAtMs, setHistorySessionStartedAtMs] = useState<number | null>(null);
+  const [excludedSignalsVersion, setExcludedSignalsVersion] = useState<number>(0);
   const [lastPollTime, setLastPollTime] = useState<string | null>(null);
   const [monitoringStartedAtMs, setMonitoringStartedAtMs] = useState<number | null>(null);
   const [monitoringElapsedSec, setMonitoringElapsedSec] = useState<number>(0);
@@ -269,7 +355,7 @@ export default function App() {
       level: 'info',
       source: 'SISTEMA',
       message:
-        `IQ Signal Monitor iniciado em Conexão Real (IQ Option) · Conta PRACTICE · Top ${MAX_MONITOR_SLOTS} ativos abertos com maior volatilidade e melhor avaliação carregados automaticamente (troque qualquer ativo pelo catálogo completo).`,
+        `IQ Signal Monitor iniciado em Conexão Real (IQ Option) · Conta PRACTICE · Top ${MAX_MONITOR_SLOTS} ativos OTC com maior volatilidade e melhor avaliação carregados automaticamente.`,
     },
   ]);
 
@@ -296,6 +382,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [autoTop10Enabled]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CHART_BARS_STORAGE_KEY, String(chartVisibleBars));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [chartVisibleBars]);
 
   // Live 1-second active monitoring uptime clock
   useEffect(() => {
@@ -367,10 +461,14 @@ export default function App() {
   accountModeRef.current = accountMode;
   const autoTradeConfigRef = useRef<AutoTradeConfig>(autoTradeConfig);
   autoTradeConfigRef.current = autoTradeConfig;
+  const maxMonitorSlotsRef = useRef<number>(maxMonitorSlots);
+  maxMonitorSlotsRef.current = maxMonitorSlots;
 
   // Refs for external backend 2000ms polling & full 310+ candle in-memory buffer
   const backendPollInFlightRef = useRef<boolean>(false);
   const consecutivePollErrorsRef = useRef<number>(0);
+  const needsFullStatusRef = useRef<boolean>(true);
+  const serverClockOffsetSecRef = useRef<number>(0);
   const externalCandlesByKeyRef = useRef<Map<string, Candle[]>>(new Map());
   const externalEvalCacheRef = useRef<
     Map<string, { sig: string; evalResult: SlotIndicatorEvaluation }>
@@ -385,6 +483,27 @@ export default function App() {
   const serverSignalsRef = useRef<SignalItem[]>([]);
   const clientSignalsRef = useRef<SignalItem[]>([]);
   const emittedClientSignalKeysRef = useRef<Set<string>>(new Set());
+  const historySessionStartedAtMsRef = useRef<number | null>(null);
+  const excludedServerSignalIdsRef = useRef<Set<string>>(new Set());
+
+  const calibrateServerClock = useCallback((serverTime?: number) => {
+    if (typeof serverTime !== 'number' || !Number.isFinite(serverTime) || serverTime <= 0) return;
+    const normalizedSec = serverTime > 1e11 ? serverTime / 1000 : serverTime;
+    const diff = normalizedSec - Date.now() / 1000;
+    if (Math.abs(diff) <= 86400) {
+      serverClockOffsetSecRef.current = diff;
+    }
+  }, []);
+
+  const getSyncedNowMs = useCallback(
+    () => Date.now() + Math.round(serverClockOffsetSecRef.current * 1000),
+    [],
+  );
+
+  const getSyncedNowSec = useCallback(
+    () => Math.floor(getSyncedNowMs() / 1000),
+    [getSyncedNowMs],
+  );
 
   useEffect(() => {
     return () => {
@@ -417,6 +536,10 @@ export default function App() {
         const res = simulatorRef.current.setAccountMode('REAL');
         setAccountMode(res.mode);
         setBalance(res.balance);
+        setSessionPnl(res.session_pnl ?? 0);
+        setWins(res.wins ?? 0);
+        setLosses(res.losses ?? 0);
+        setTies(res.ties ?? 0);
         setStopReason(null);
         setRealConfirmOpen(false);
         appendLog(
@@ -439,18 +562,26 @@ export default function App() {
         );
         setAccountMode(res.mode);
         setBalance(res.balance);
+        setSessionPnl(res.session_pnl ?? 0);
+        setWins(res.wins ?? 0);
+        setLosses(res.losses ?? 0);
+        setTies(res.ties ?? 0);
         setStopReason(null);
         setRealConfirmOpen(false);
         appendLog(
           'warning',
           'CONTA',
-          `CONTA REAL ATIVADA — Saldo atual: ${formatCurrency(res.balance)}. Atenção ao Auto-Trade!`,
+          `CONTA REAL ATIVADA — Saldo atual: ${formatCurrency(res.balance)}. Placar da sessão zerado.`,
         );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao alternar para Conta REAL.';
+      const isBusy = err instanceof ApiRequestError && err.status === 503;
       setErrorMessage(msg);
-      appendLog('error', 'CONTA', msg);
+      if (isBusy) {
+        setRealConfirmOpen(false);
+      }
+      appendLog(isBusy ? 'warning' : 'error', 'CONTA', msg);
     } finally {
       setSwitchingAccount(false);
     }
@@ -464,6 +595,10 @@ export default function App() {
         const res = simulatorRef.current.setAccountMode('PRACTICE');
         setAccountMode(res.mode);
         setBalance(res.balance);
+        setSessionPnl(res.session_pnl ?? 0);
+        setWins(res.wins ?? 0);
+        setLosses(res.losses ?? 0);
+        setTies(res.ties ?? 0);
         setStopReason(null);
         appendLog(
           'success',
@@ -478,29 +613,284 @@ export default function App() {
         );
         setAccountMode(res.mode);
         setBalance(res.balance);
+        setSessionPnl(res.session_pnl ?? 0);
+        setWins(res.wins ?? 0);
+        setLosses(res.losses ?? 0);
+        setTies(res.ties ?? 0);
         setStopReason(null);
         appendLog(
           'success',
           'CONTA',
-          `Retornado para CONTA PRACTICE (Treinamento). Saldo: ${formatCurrency(res.balance)}.`,
+          `Retornado para CONTA PRACTICE (Treinamento). Saldo: ${formatCurrency(res.balance)}. Placar da sessão zerado.`,
         );
       } else {
         setAccountMode('PRACTICE');
+        setSessionPnl(0);
+        setWins(0);
+        setLosses(0);
+        setTies(0);
+        setStopReason(null);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao retornar para Conta PRACTICE.';
+      const isBusy = err instanceof ApiRequestError && err.status === 503;
       setErrorMessage(msg);
-      appendLog('error', 'CONTA', msg);
+      appendLog(isBusy ? 'warning' : 'error', 'CONTA', msg);
     } finally {
       setSwitchingAccount(false);
     }
   }, [mode, connected, formValues.backendUrl, appendLog]);
 
+  const globalSettingsRef = useRef({
+    timeframe: globalTimeframe,
+    strategy: globalStrategy,
+    scriptId: globalScriptId,
+    consecutiveCandles: globalConsecutiveCandles,
+  });
+  globalSettingsRef.current = {
+    timeframe: globalTimeframe,
+    strategy: globalStrategy,
+    scriptId: globalScriptId,
+    consecutiveCandles: globalConsecutiveCandles,
+  };
+
+  // Standardize Timeframe, Strategy & Script across ALL monitored slots simultaneously
+  const handleUpdateGlobalSettings = useCallback(
+    (patch: {
+      timeframe?: number;
+      strategy?: StrategyType;
+      scriptId?: string;
+      consecutiveCandles?: number;
+    }) => {
+      const nextTf: TimeframeSeconds =
+        patch.timeframe === 60 || patch.timeframe === 300 || patch.timeframe === 900
+          ? patch.timeframe
+          : globalSettingsRef.current.timeframe;
+      const nextStrat = patch.strategy ?? globalSettingsRef.current.strategy;
+      const nextScriptId = patch.scriptId ?? globalSettingsRef.current.scriptId;
+      const nextCons = patch.consecutiveCandles ?? globalSettingsRef.current.consecutiveCandles;
+
+      if (patch.timeframe !== undefined) {
+        setGlobalTimeframe(nextTf);
+        const syncedExp = getExpirationMinutesForTimeframe(nextTf);
+        setAutoTradeConfig((prev) =>
+          prev.expiration === syncedExp ? prev : { ...prev, expiration: syncedExp },
+        );
+      }
+      if (patch.strategy !== undefined) setGlobalStrategy(nextStrat);
+      if (patch.scriptId !== undefined) setGlobalScriptId(nextScriptId);
+      if (patch.consecutiveCandles !== undefined) setGlobalConsecutiveCandles(nextCons);
+
+      externalEvalCacheRef.current.clear();
+
+      setSlots((prev) =>
+        prev.map((slot) => ({
+          ...slot,
+          timeframe: nextTf,
+          strategy: nextStrat,
+          scriptId: nextScriptId,
+          consecutiveCandles: nextCons,
+        })),
+      );
+
+      const scriptObj = scriptsRef.current.find((s) => s.id === nextScriptId);
+      const summaryParts: string[] = [];
+      if (patch.timeframe !== undefined) summaryParts.push(`Tempo ${formatTimeframeShort(nextTf)}`);
+      if (patch.strategy !== undefined || patch.scriptId !== undefined) {
+        summaryParts.push(
+          nextStrat === 'quadcode_script'
+            ? `Script "${scriptObj?.shortName || scriptObj?.name || nextScriptId}"`
+            : nextStrat === 'sma100_macd_rsi'
+              ? 'SMA 100 + MACD + RSI'
+              : nextStrat === 'consecutive_candles'
+                ? `Velas (${nextCons}x Client-side)`
+                : nextStrat === 'consecutive_3'
+                  ? 'Velas Consecutivas 3x (Backend)'
+                  : 'Score Pro V5 (Backend)',
+        );
+      }
+      if (summaryParts.length > 0) {
+        appendLog(
+          'success',
+          'MONITOR',
+          `Padronizado em todos os ${slotsRef.current.length} ativos: ${summaryParts.join(' · ')}.`,
+        );
+      }
+    },
+    [appendLog],
+  );
+
+  // Firebase Auth listener: hydrate private vault & cloud scripts upon Google Sign-In
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setFirebaseSyncStatus('idle');
+        setFirebaseSyncMessage(null);
+        return;
+      }
+
+      setFirebaseSyncStatus('loading');
+      setFirebaseSyncMessage('Carregando credenciais e scripts da nuvem...');
+      try {
+        const { vault, scripts: cloudScripts } = await loadUserVaultAndScripts(user.uid);
+        if (vault) {
+          setFormValues((prev) => ({
+            ...prev,
+            email: vault.iqEmail || prev.email,
+            password: vault.iqPassword || prev.password,
+            telegramToken: vault.telegramToken || prev.telegramToken,
+            telegramChatId: vault.telegramChatId || prev.telegramChatId,
+            backendUrl: vault.backendUrl || prev.backendUrl,
+          }));
+
+          const loadedTf: TimeframeSeconds =
+            vault.globalTimeframe === 300 || vault.globalTimeframe === 900 ? vault.globalTimeframe : 60;
+          const loadedStrat = vault.globalStrategy || 'quadcode_script';
+          const loadedScriptId = vault.globalScriptId || DEFAULT_SCRIPTS[0].id;
+          const loadedCons = vault.consecutiveCandles || 3;
+
+          setGlobalTimeframe(loadedTf);
+          setGlobalStrategy(loadedStrat);
+          setGlobalScriptId(loadedScriptId);
+          setGlobalConsecutiveCandles(loadedCons);
+          setChartVisibleBars(clampChartBars(vault.chartVisibleBars));
+          setAutoTop10Enabled(vault.autoTop20Enabled);
+          setAutoTradeConfig((prev) => ({
+            ...prev,
+            operationMode: vault.operationMode,
+            marketType: vault.marketType,
+            amount: vault.amount,
+            expiration: getExpirationMinutesForTimeframe(loadedTf),
+            stopWin: vault.stopWin,
+            stopLoss: vault.stopLoss,
+          }));
+          setSlots((prev) =>
+            prev.map((s) => ({
+              ...s,
+              timeframe: loadedTf,
+              strategy: loadedStrat,
+              scriptId: loadedScriptId,
+              consecutiveCandles: loadedCons,
+            })),
+          );
+        }
+
+        if (cloudScripts.length > 0) {
+          setScripts((prev) => {
+            const byId = new Map<string, QuadCodeScriptDefinition>();
+            for (const sc of DEFAULT_SCRIPTS) byId.set(sc.id, sc);
+            for (const sc of prev) byId.set(sc.id, sc);
+            for (const sc of cloudScripts) byId.set(sc.id, sc);
+            return Array.from(byId.values());
+          });
+        }
+
+        setFirebaseSyncStatus('saved');
+        setFirebaseSyncMessage(
+          vault || cloudScripts.length > 0
+            ? `Conta sincronizada (${cloudScripts.length} script(s) na nuvem).`
+            : 'Conectado ao Firebase. Toque em "Salvar" para guardar seus dados na nuvem.',
+        );
+        appendLog('success', 'SISTEMA', `Cofre Firebase conectado (${user.email ?? 'Google'}).`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Falha ao carregar dados do Firebase.';
+        setFirebaseSyncStatus('error');
+        setFirebaseSyncMessage(msg);
+        appendLog('error', 'SISTEMA', `Erro Firebase: ${msg}`);
+      }
+    });
+    return () => unsubscribe();
+  }, [appendLog]);
+
+  const handleFirebaseSignIn = useCallback(async () => {
+    setFirebaseAuthLoading(true);
+    setFirebaseSyncMessage(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível concluir o login Google.';
+      setFirebaseSyncStatus('error');
+      setFirebaseSyncMessage(msg);
+      appendLog('error', 'SISTEMA', `Login Google: ${msg}`);
+    } finally {
+      setFirebaseAuthLoading(false);
+    }
+  }, [appendLog]);
+
+  const handleFirebaseSignOut = useCallback(async () => {
+    setFirebaseAuthLoading(true);
+    try {
+      await signOutFirebase();
+      setFirebaseSyncStatus('idle');
+      setFirebaseSyncMessage(null);
+      appendLog('info', 'SISTEMA', 'Desconectado da conta Google Firebase.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao sair da conta Google.';
+      setFirebaseSyncStatus('error');
+      setFirebaseSyncMessage(msg);
+    } finally {
+      setFirebaseAuthLoading(false);
+    }
+  }, [appendLog]);
+
+  const handleSaveFirebaseVault = useCallback(async () => {
+    if (!firebaseUser) return;
+    setFirebaseSyncStatus('saving');
+    setFirebaseSyncMessage('Salvando credenciais, configurações e scripts na nuvem...');
+    try {
+      await saveUserVault(firebaseUser.uid, {
+        iqEmail: formValues.email,
+        iqPassword: formValues.password,
+        telegramToken: formValues.telegramToken,
+        telegramChatId: formValues.telegramChatId,
+        backendUrl: formValues.backendUrl,
+        globalTimeframe,
+        globalStrategy,
+        globalScriptId,
+        consecutiveCandles: globalConsecutiveCandles,
+        chartVisibleBars,
+        autoTop20Enabled: autoTop10Enabled,
+        operationMode: autoTradeConfig.operationMode,
+        marketType: autoTradeConfig.marketType,
+        amount: autoTradeConfig.amount,
+        stopWin: autoTradeConfig.stopWin,
+        stopLoss: autoTradeConfig.stopLoss,
+      });
+
+      for (const sc of scriptsRef.current) {
+        await saveUserScriptToCloud(firebaseUser.uid, sc);
+      }
+
+      setFirebaseSyncStatus('saved');
+      setFirebaseSyncMessage(
+        `Salvo na nuvem às ${nowTimeString()} (${scriptsRef.current.length} scripts sincronizados).`,
+      );
+      appendLog('success', 'SISTEMA', 'Login IQ, Telegram, configurações e scripts salvos no Firebase.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao salvar dados no Firebase.';
+      setFirebaseSyncStatus('error');
+      setFirebaseSyncMessage(msg);
+      appendLog('error', 'SISTEMA', `Erro ao salvar no Firebase: ${msg}`);
+    }
+  }, [
+    firebaseUser,
+    formValues,
+    globalTimeframe,
+    globalStrategy,
+    globalScriptId,
+    globalConsecutiveCandles,
+    chartVisibleBars,
+    autoTop10Enabled,
+    autoTradeConfig,
+    appendLog,
+  ]);
+
   const handleAddSlot = useCallback(
     (rawSymbol: string) => {
-      const cleanSymbol = rawSymbol.trim().toUpperCase();
-      if (!cleanSymbol || !/^[A-Z0-9._-]{2,24}$/.test(cleanSymbol)) {
-        const msg = 'Código de ativo inválido. Use letras, números, ponto ou hífen (ex.: EURUSD-OTC, AAPL, BTCUSD).';
+      const cleanSymbol = ensureOtcSymbol(rawSymbol);
+      if (!cleanSymbol) {
+        const msg = 'Código de ativo OTC inválido. Informe um símbolo válido (ex.: EURUSD-OTC, NVIDIA-OTC).';
         setErrorMessage(msg);
         appendLog('warning', 'MONITOR', msg);
         return;
@@ -508,28 +898,40 @@ export default function App() {
 
       setErrorMessage(null);
       setSlots((prev) => {
-        if (prev.length >= MAX_MONITOR_SLOTS) {
+        const limit = Math.max(MAX_MONITOR_SLOTS, maxMonitorSlotsRef.current);
+        const existing = prev.find((s) => s.asset.trim().toUpperCase() === cleanSymbol);
+        if (existing) {
+          setSelectedSlotId(existing.id);
           appendLog(
-            'warning',
+            'info',
             'MONITOR',
-            `Limite de ${MAX_MONITOR_SLOTS} ativos simultâneos atingido.`,
+            `Ativo ${cleanSymbol} já está na grade (${prev.length}/${limit}).`,
           );
           return prev;
         }
+        if (prev.length >= limit) {
+          appendLog(
+            'warning',
+            'MONITOR',
+            `Limite de ${limit} ativos simultâneos atingido.`,
+          );
+          return prev;
+        }
+        const gs = globalSettingsRef.current;
         const newSlot: MonitorSlotConfig = {
-          id: `slot-${Date.now()}-${prev.length + 1}`,
+          id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${prev.length + 1}`,
           asset: cleanSymbol,
-          timeframe: 60,
-          strategy: 'quadcode_script',
-          consecutiveCandles: 3,
-          scriptId: scripts[0]?.id ?? DEFAULT_SCRIPTS[0].id,
+          timeframe: gs.timeframe,
+          strategy: gs.strategy,
+          consecutiveCandles: gs.consecutiveCandles,
+          scriptId: gs.scriptId || scripts[0]?.id || DEFAULT_SCRIPTS[0].id,
           enabled: true,
         };
         setSelectedSlotId(newSlot.id);
         appendLog(
           'info',
           'MONITOR',
-          `Ativo adicionado: ${cleanSymbol} (${prev.length + 1}/${MAX_MONITOR_SLOTS}).`,
+          `Ativo adicionado: ${cleanSymbol} (${prev.length + 1}/${limit} · ${formatTimeframeShort(gs.timeframe)}).`,
         );
         return [...prev, newSlot];
       });
@@ -550,6 +952,14 @@ export default function App() {
         // Non-fatal: UI already switched immediately using in-memory candles_by_asset buffer
       });
   }, []);
+
+  const handleSelectSlotFromMobileAssets = useCallback(
+    (slotId: string) => {
+      handleSelectSlot(slotId);
+      setActiveMobileTab('chart');
+    },
+    [handleSelectSlot],
+  );
 
   const handleRemoveSlot = useCallback(
     (slotId: string) => {
@@ -576,21 +986,31 @@ export default function App() {
 
   const applyTop10FromCatalog = useCallback(
     (sourceAssets: AvailableAssetItem[], sourceLabel: string) => {
-      const top10 = selectTop10VolatileBestRated(sourceAssets, MAX_MONITOR_SLOTS);
+      const limit = maxMonitorSlotsRef.current;
+      const top10 = selectTop10VolatileBestRated(sourceAssets, limit);
       if (top10.length === 0) {
         appendLog(
           'warning',
           'MONITOR',
-          `Nenhum ativo aberto disponível no momento para preencher o Top ${MAX_MONITOR_SLOTS} automático.`,
+          `Nenhum ativo aberto disponível no momento para preencher o Top ${limit} automático.`,
         );
         return;
       }
 
-      const currentSlots = slotsRef.current;
+      const gs = globalSettingsRef.current;
+      const globalTemplate: MonitorSlotConfig = {
+        id: 'template',
+        asset: '',
+        timeframe: gs.timeframe,
+        strategy: gs.strategy,
+        consecutiveCandles: gs.consecutiveCandles,
+        scriptId: gs.scriptId || scriptsRef.current[0]?.id || DEFAULT_SCRIPTS[0].id,
+        enabled: true,
+      };
       const nextSlots = buildSlotsFromAssets(
         top10,
-        scriptsRef.current[0]?.id ?? DEFAULT_SCRIPTS[0].id,
-        currentSlots[0],
+        globalTemplate.scriptId,
+        globalTemplate,
       );
       slotsRef.current = nextSlots;
       selectedSlotRef.current = nextSlots[0];
@@ -605,7 +1025,7 @@ export default function App() {
       appendLog(
         'success',
         'MONITOR',
-        `Top ${top10.length} ativos abertos (maior volatilidade + avaliação) selecionados automaticamente [${sourceLabel}]: ${preview}${top10.length > 4 ? '...' : ''}.`,
+        `Top ${top10.length} ativos OTC (melhor volatilidade + avaliação) selecionados automaticamente [${sourceLabel}]: ${preview}${top10.length > 4 ? '...' : ''}.`,
       );
     },
     [appendLog],
@@ -613,10 +1033,10 @@ export default function App() {
 
   const handleReplaceSlotAsset = useCallback(
     (slotId: string, rawSymbol: string) => {
-      const cleanSymbol = rawSymbol.trim().toUpperCase();
-      if (!cleanSymbol || !/^[A-Z0-9._-]{2,24}$/.test(cleanSymbol)) {
+      const cleanSymbol = ensureOtcSymbol(rawSymbol);
+      if (!cleanSymbol) {
         const msg =
-          'Código de ativo inválido. Use letras, números, ponto ou hífen (ex.: EURUSD-OTC, AAPL, NVDA, PETR4).';
+          'Código de ativo OTC inválido. Informe um símbolo válido (ex.: EURUSD-OTC, GBPUSD-OTC, NVIDIA-OTC).';
         setErrorMessage(msg);
         appendLog('warning', 'MONITOR', msg);
         return;
@@ -663,27 +1083,29 @@ export default function App() {
     try {
       if (mode === 'backend' && connected) {
         const res = await backendApi.getAssets(formValues.backendUrl, sessionTokenRef.current, true);
-        if (res.ok && Array.isArray(res.assets) && res.assets.length > 0) {
-          setAvailableAssets(res.assets);
+        const otcAssets = mergeOtcCatalogWithUniverse(Array.isArray(res.assets) ? res.assets : []);
+        if (res.ok && otcAssets.length > 0) {
+          setAvailableAssets(otcAssets);
           setCatalogSource('live_iq');
-          const openCount = res.assets.filter((a) => a.is_open).length;
+          const openCount = otcAssets.filter((a) => a.is_open).length;
           appendLog(
             'info',
             'API',
-            `Catálogo da IQ Option atualizado: ${res.assets.length} ativos (${openCount} disponíveis).`,
+            `Catálogo OTC da IQ Option atualizado: ${otcAssets.length} ativos OTC (${openCount} abertos · ranking automático).`,
           );
-          return res.assets;
+          return otcAssets;
         }
       } else {
         const simRes = simulatorRef.current.getAvailableAssets();
-        setAvailableAssets(simRes.assets);
+        const otcAssets = mergeOtcCatalogWithUniverse(simRes.assets);
+        setAvailableAssets(otcAssets);
         setCatalogSource('catalog');
         appendLog(
           'info',
           'SIMULADOR',
-          `Catálogo atualizado: ${simRes.assets.length} ativos (${simRes.open_count ?? 0} abertos no horário atual).`,
+          `Catálogo OTC atualizado: ${otcAssets.length} ativos OTC (${otcAssets.filter((a) => a.is_open).length} abertos · ranking automático).`,
         );
-        return simRes.assets;
+        return otcAssets;
       }
     } catch {
       // Non-fatal
@@ -718,23 +1140,33 @@ export default function App() {
         const exists = prev.some((s) => s.id === updated.id);
         return exists ? prev.map((s) => (s.id === updated.id ? updated : s)) : [...prev, updated];
       });
-      appendLog('info', 'SCRIPT', `Script "${updated.name}" salvo.`);
+      if (firebaseUser) {
+        void saveUserScriptToCloud(firebaseUser.uid, updated).catch((err) => {
+          const msg = err instanceof Error ? err.message : 'Erro ao sincronizar script no Firebase.';
+          appendLog('warning', 'SCRIPT', msg);
+        });
+      }
+      appendLog('info', 'SCRIPT', `Script JavaScript "${updated.name}" salvo.`);
     },
-    [appendLog],
+    [firebaseUser, appendLog],
   );
 
   const handleCreateScript = useCallback((): QuadCodeScriptDefinition => {
     const created: QuadCodeScriptDefinition = {
       id: `script-${Date.now()}`,
-      name: 'Novo Script QuadCode',
-      shortName: 'NOVO SCRIPT',
-      code: `instrument {\n    name = "Novo Script QuadCode",\n    short_name = "NOVO SCRIPT",\n    overlay = true\n}\n\nema9 = ema(close, 9)\nema21 = ema(close, 21)\nplot(ema9, "EMA 9", "#00E5FF", 2)\nplot(ema21, "EMA 21", "#FFD700", 2)\n\ncompra = ema9 > ema21 and ema9[1] <= ema21[1]\nvenda = ema9 < ema21 and ema9[1] >= ema21[1]\n\nplot_shape(compra, "CALL", shape_style.arrowup, shape_size.large, "#00FF88", shape_location.belowbar, 0, "CALL", "#00FF88")\nplot_shape(venda, "PUT", shape_style.arrowdown, shape_size.large, "#FF3355", shape_location.abovebar, 0, "PUT", "#FF3355")\n`,
+      name: 'Novo Script JavaScript',
+      shortName: 'NOVO JS',
+      language: 'javascript',
+      code: `instrument({\n  name: "Novo Script JavaScript",\n  shortName: "NOVO JS",\n  overlay: true\n});\n\nconst ema9 = ema(close, 9);\nconst ema21 = ema(close, 21);\nconst rsi14 = rsi(close, 14);\n\nplot(ema9, "EMA 9", "#38BDF8", 2);\nplot(ema21, "EMA 21", "#FBBF24", 2);\n\nfor (let i = 1; i < length; i++) {\n  if (ema9[i] === null || ema21[i] === null || rsi14[i] === null) continue;\n  if (crossover(ema9, ema21, i) && rsi14[i] >= 48) {\n    signalCall(i, "CALL");\n  } else if (crossunder(ema9, ema21, i) && rsi14[i] <= 52) {\n    signalPut(i, "PUT");\n  }\n}\n`,
       updatedAt: new Date().toISOString(),
     };
     setScripts((prev) => [...prev, created]);
-    appendLog('info', 'SCRIPT', 'Novo script QuadCode criado na biblioteca.');
+    if (firebaseUser) {
+      void saveUserScriptToCloud(firebaseUser.uid, created).catch(() => {});
+    }
+    appendLog('info', 'SCRIPT', 'Novo script JavaScript criado na biblioteca.');
     return created;
-  }, [appendLog]);
+  }, [firebaseUser, appendLog]);
 
   const handleDeleteScript = useCallback(
     (scriptId: string) => {
@@ -742,6 +1174,9 @@ export default function App() {
         if (prev.length <= 1) return prev;
         const remaining = prev.filter((s) => s.id !== scriptId);
         const fallbackId = remaining[0].id;
+        if (globalSettingsRef.current.scriptId === scriptId) {
+          setGlobalScriptId(fallbackId);
+        }
         setSlots((slotPrev) =>
           slotPrev.map((slot) =>
             slot.scriptId === scriptId ? { ...slot, scriptId: fallbackId } : slot,
@@ -749,32 +1184,28 @@ export default function App() {
         );
         return remaining;
       });
+      if (firebaseUser) {
+        void deleteUserScriptFromCloud(firebaseUser.uid, scriptId).catch(() => {});
+      }
       appendLog('info', 'SCRIPT', 'Script removido da biblioteca.');
     },
-    [appendLog],
+    [firebaseUser, appendLog],
   );
 
-  const handleApplyScriptToSelectedSlot = useCallback(
+  const handleApplyScriptToAllSlots = useCallback(
     (scriptId: string) => {
-      if (!selectedSlot) return;
-      handleUpdateSlot(selectedSlot.id, {
+      handleUpdateGlobalSettings({
         strategy: 'quadcode_script',
         scriptId,
       });
-      const sc = scripts.find((s) => s.id === scriptId);
-      appendLog(
-        'success',
-        'SCRIPT',
-        `Script "${sc?.shortName || sc?.name || scriptId}" aplicado ao ativo ${selectedSlot.asset}.`,
-      );
     },
-    [selectedSlot, scripts, handleUpdateSlot, appendLog],
+    [handleUpdateGlobalSettings],
   );
 
   const handleValidateScript = useCallback(
     async (code: string) => {
       const targetAsset = selectedSlot?.asset || 'EURUSD-OTC';
-      const targetTf = selectedSlot?.timeframe || 60;
+      const targetTf = globalSettingsRef.current.timeframe || 60;
 
       if (mode === 'backend') {
         try {
@@ -806,12 +1237,12 @@ export default function App() {
         260,
         Math.floor(Date.now() / 1000),
       );
-      const result = evaluateQuadCodeScript(code, candles);
+      const result = evaluateStrategyScript(code, candles);
       appendLog(
         result.ok ? 'success' : 'error',
         'SCRIPT',
         result.ok
-          ? `Backtest sandbox (${candles.length} velas): ${result.summary.totalCalls} CALL, ${result.summary.totalPuts} PUT, ${result.plots.length} linhas.`
+          ? `Backtest JS (${candles.length} velas): ${result.summary.totalCalls} CALL, ${result.summary.totalPuts} PUT, ${result.plots.length} linhas.`
           : `Erro no script: ${result.error}`,
       );
       return {
@@ -863,11 +1294,17 @@ export default function App() {
       serverSignalsRef.current = [];
       clientSignalsRef.current = [];
       emittedClientSignalKeysRef.current.clear();
+      historySessionStartedAtMsRef.current = null;
+      setHistorySessionStartedAtMs(null);
+      excludedServerSignalIdsRef.current.clear();
+      setExcludedSignalsVersion((v) => v + 1);
       initialDiagnosticStateRef.current = 'none';
       lastBackendErrorRef.current = null;
       const freshCatalog = buildSimulatedAssetCatalog(isSimulatedMarketOpen);
       setAvailableAssets(freshCatalog);
       setCatalogSource('catalog');
+      maxMonitorSlotsRef.current = MAX_MONITOR_SLOTS;
+      setMaxMonitorSlots(MAX_MONITOR_SLOTS);
       setSignals([]);
       setMode(nextMode);
 
@@ -1028,8 +1465,35 @@ export default function App() {
             sessionTokenRef.current,
           )
           .then((res) => {
+            // Early signal rejected before official :00 candle close — unlock key so next tick retries cleanly
+            const isEarlyRetryable =
+              res.ok === false &&
+              !res.order_executed &&
+              !res.duplicate &&
+              !res.signal &&
+              !res.stop_reason;
+
+            if (isEarlyRetryable) {
+              emittedClientSignalKeysRef.current.delete(key);
+              clientSignalsRef.current = clientSignalsRef.current.filter(
+                (item) => item.id !== localId,
+              );
+              syncMergedSignalsState();
+              appendLog(
+                'info',
+                'ORDEM',
+                res.message ||
+                  `Sinal ${trigger.direction} em ${cleanAsset} aguardando fechamento :00 da vela (nova tentativa automática).`,
+              );
+              return;
+            }
+
             const effectiveOrderError =
               res.order_error ?? (!res.order_executed && isAutoTrade ? res.message ?? null : null);
+            const resolvedResult =
+              res.signal?.result ??
+              (!res.order_executed && isAutoTrade && !res.duplicate ? 'FAILED' : undefined);
+
             clientSignalsRef.current = clientSignalsRef.current.map((item) =>
               item.id === localId
                 ? {
@@ -1039,6 +1503,8 @@ export default function App() {
                     order_id: res.order_id ?? res.signal?.order_id ?? item.order_id,
                     order_executed: Boolean(res.order_executed),
                     order_error: effectiveOrderError,
+                    result: resolvedResult ?? item.result,
+                    pnl_estimated: res.signal?.pnl_estimated ?? item.pnl_estimated,
                     market_type: res.market_type ?? res.signal?.market_type ?? item.market_type,
                     account_mode: res.account_mode ?? res.signal?.account_mode ?? item.account_mode,
                     telegram_sent: Boolean(res.telegram_sent),
@@ -1074,6 +1540,9 @@ export default function App() {
 
             if (res.stop_reason) {
               setStopReason(res.stop_reason);
+              setErrorMessage(res.stop_reason);
+              setMonitoring(false);
+              setConnectionState('connected');
               appendLog('warning', 'MONITOR', res.stop_reason);
             }
           })
@@ -1088,6 +1557,7 @@ export default function App() {
                     ...item,
                     order_executed: false,
                     order_error: isAutoTrade ? errMsg : null,
+                    result: isAutoTrade ? 'FAILED' : item.result,
                     telegram_sent: false,
                     telegram_error: errMsg,
                   }
@@ -1145,7 +1615,7 @@ export default function App() {
     (cleanAsset: string, timeframe: number, fullCandles: Candle[]) => {
       if (clientSignalsRef.current.length === 0 || fullCandles.length < 2) return;
 
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = getSyncedNowSec();
       const latestCandle = fullCandles[fullCandles.length - 1];
       let changed = false;
 
@@ -1209,7 +1679,7 @@ export default function App() {
         syncMergedSignalsState();
       }
     },
-    [appendLog, defaultBackendUrl, syncMergedSignalsState],
+    [appendLog, defaultBackendUrl, syncMergedSignalsState, getSyncedNowSec],
   );
 
   const evaluateWithCache = useCallback(
@@ -1224,7 +1694,7 @@ export default function App() {
         strategy === 'quadcode_script'
           ? currentScripts.find((s) => s.id === slot?.scriptId) ?? currentScripts[0]
           : undefined;
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = getSyncedNowSec();
       const { closedCount } = splitClosedAndFormingCandles(fullCandles, nowSec);
       const sig = [
         strategy,
@@ -1245,13 +1715,13 @@ export default function App() {
         slot,
         fullCandles,
         currentScripts,
-        CHART_VISIBLE_BARS,
+        Math.max(CHART_VISIBLE_BARS, fullCandles.length),
         nowSec,
       );
       externalEvalCacheRef.current.set(cacheKey, { sig, evalResult });
       return evalResult;
     },
-    [],
+    [getSyncedNowSec],
   );
 
   const reconcileSlotsWithServerAssets = useCallback(
@@ -1263,7 +1733,7 @@ export default function App() {
             .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
             .map((s) => s.trim().toUpperCase()),
         ),
-      ).slice(0, MAX_MONITOR_SLOTS);
+      ).slice(0, maxMonitorSlotsRef.current);
       if (cleanServerAssets.length === 0) return slotsRef.current;
 
       const currentSlots = slotsRef.current;
@@ -1382,7 +1852,7 @@ export default function App() {
             typeof m.seconds_to_close === 'number'
               ? m.seconds_to_close
               : lastCandle
-                ? getSecondsToCandleClose(lastCandle.to, Date.now(), tf)
+                ? getSecondsToCandleClose(lastCandle.to, getSyncedNowMs(), tf)
                 : undefined;
 
           for (const slotCfg of targetSlots) {
@@ -1593,6 +2063,12 @@ export default function App() {
             }
           } else if (loggedAssetErrorsRef.current.has(frame.asset)) {
             loggedAssetErrorsRef.current.delete(frame.asset);
+            externalBackfilledKeyRef.current.delete(bufferKey);
+            appendLog(
+              'success',
+              'MONITOR',
+              `Ativo ${frame.asset} recuperado automaticamente — velas retomadas.`,
+            );
           }
 
           if (
@@ -1617,7 +2093,7 @@ export default function App() {
             frame.asset === multi.focusedAsset && typeof fallback.seconds_to_close === 'number'
               ? fallback.seconds_to_close
               : lastCandle
-                ? getSecondsToCandleClose(lastCandle.to, Date.now(), timeframe)
+                ? getSecondsToCandleClose(lastCandle.to, getSyncedNowMs(), timeframe)
                 : undefined;
 
           for (const slot of matchingSlots) {
@@ -1798,7 +2274,7 @@ export default function App() {
         typeof fallback.seconds_to_close === 'number'
           ? fallback.seconds_to_close
           : lastCandle
-            ? getSecondsToCandleClose(lastCandle.to, Date.now(), timeframe)
+            ? getSecondsToCandleClose(lastCandle.to, getSyncedNowMs(), timeframe)
             : undefined;
 
       // Update ONLY slots whose configured asset strictly matches `cleanAsset` (never copy onto other assets!)
@@ -1907,6 +2383,7 @@ export default function App() {
       dispatchClientLiveTrigger,
       resolvePendingClientSignals,
       reconcileSlotsWithServerAssets,
+      getSyncedNowMs,
     ],
   );
 
@@ -1930,7 +2407,7 @@ export default function App() {
 
     const lastCandle = fullCandles[fullCandles.length - 1];
     const secToClose = lastCandle
-      ? getSecondsToCandleClose(lastCandle.to, Date.now(), tf)
+      ? getSecondsToCandleClose(lastCandle.to, getSyncedNowMs(), tf)
       : undefined;
     const evalResult = evaluateWithCache(
       `${bufferKey}:${selectedSlot.id}`,
@@ -2039,10 +2516,11 @@ export default function App() {
           setWins(bal.wins);
           setLosses(bal.losses);
           setTies(bal.ties ?? 0);
-          setAvailableAssets(simCatalog.assets);
+          const simOtcAssets = mergeOtcCatalogWithUniverse(simCatalog.assets);
+          setAvailableAssets(simOtcAssets);
           setCatalogSource('catalog');
           if (autoTop10Enabled) {
-            applyTop10FromCatalog(simCatalog.assets, 'Simulação Offline');
+            applyTop10FromCatalog(simOtcAssets, 'Simulação Offline · OTC');
           }
           setInfoMessage(res.message);
           appendLog('success', 'SIMULADOR', res.message);
@@ -2093,6 +2571,10 @@ export default function App() {
           serverSignalsRef.current = [];
           clientSignalsRef.current = [];
           emittedClientSignalKeysRef.current.clear();
+          historySessionStartedAtMsRef.current = null;
+          setHistorySessionStartedAtMs(null);
+          excludedServerSignalIdsRef.current.clear();
+          setExcludedSignalsVersion((v) => v + 1);
           initialDiagnosticStateRef.current = 'none';
           lastBackendErrorRef.current = null;
           setSlotStatuses({});
@@ -2106,19 +2588,21 @@ export default function App() {
           setInfoMessage(res.message || 'Conectado ao backend em Conta PRACTICE.');
           appendLog('success', 'API', res.message || 'Conexão estabelecida com sucesso.');
 
+          needsFullStatusRef.current = true;
           // Non-blocking health check + delayed opcode refresh (~18s after login when update_ACTIVES_OPCODE finishes)
           void backendApi
             .getHealth(formValues.backendUrl)
             .then((health) => {
+              const resolvedMax = resolveMaxMonitorSlots(health?.max_assets ?? health?.max_monitors);
+              if (resolvedMax !== maxMonitorSlotsRef.current) {
+                maxMonitorSlotsRef.current = resolvedMax;
+                setMaxMonitorSlots(resolvedMax);
+              }
               if (health?.service) {
                 appendLog(
                   'info',
                   'API',
-                  `Backend ativo: ${health.service}${
-                    typeof health.max_assets === 'number'
-                      ? ` (até ${health.max_assets} ativos simultâneos)`
-                      : ''
-                  }.`,
+                  `Backend ativo: ${health.service} (até ${resolvedMax} ativos simultâneos).`,
                 );
               }
             })
@@ -2131,16 +2615,18 @@ export default function App() {
             void backendApi
               .getAssets(targetUrlForOpcodes, sessionTokenRef.current)
               .then((delayedRes) => {
+                const delayedOtc = mergeOtcCatalogWithUniverse(
+                  Array.isArray(delayedRes.assets) ? delayedRes.assets : [],
+                );
                 if (
                   modeRef.current === 'backend' &&
                   connectedRef.current &&
                   delayedRes.ok &&
-                  Array.isArray(delayedRes.assets) &&
-                  delayedRes.assets.length > 0
+                  delayedOtc.length > 0
                 ) {
                   setAvailableAssets((prev) =>
-                    delayedRes.assets.length >= prev.length || catalogSource !== 'live_iq'
-                      ? delayedRes.assets
+                    delayedOtc.length >= prev.length || catalogSource !== 'live_iq'
+                      ? delayedOtc
                       : prev,
                   );
                   setCatalogSource('live_iq');
@@ -2183,24 +2669,31 @@ export default function App() {
             if (
               assetsSettled.status === 'fulfilled' &&
               assetsSettled.value.ok &&
-              Array.isArray(assetsSettled.value.assets) &&
-              assetsSettled.value.assets.length > 0
+              Array.isArray(assetsSettled.value.assets)
             ) {
-              const assets = assetsSettled.value.assets;
-              setAvailableAssets(assets);
-              setCatalogSource('live_iq');
-              const openCount = assets.filter((a) => a.is_open).length;
-              appendLog(
-                'info',
-                'API',
-                `Catálogo da IQ Option carregado: ${assets.length} ativos (${openCount} disponíveis).`,
-              );
-              if (autoTop10Enabled && !statusRes?.monitoring) {
-                applyTop10FromCatalog(assets, 'IQ Option ao vivo');
+              const otcAssets = mergeOtcCatalogWithUniverse(assetsSettled.value.assets);
+              if (otcAssets.length > 0) {
+                setAvailableAssets(otcAssets);
+                setCatalogSource('live_iq');
+                const openCount = otcAssets.filter((a) => a.is_open).length;
+                appendLog(
+                  'info',
+                  'API',
+                  `Catálogo OTC da IQ Option carregado: ${otcAssets.length} ativos OTC (${openCount} abertos · ranking automático).`,
+                );
+                if (autoTop10Enabled && !statusRes?.monitoring) {
+                  applyTop10FromCatalog(otcAssets, 'IQ Option OTC ao vivo');
+                }
               }
             }
 
             if (statusRes) {
+              calibrateServerClock(statusRes.server_time);
+              if (typeof statusRes.max_assets === 'number' && statusRes.max_assets >= 1) {
+                const resolvedMax = resolveMaxMonitorSlots(statusRes.max_assets);
+                maxMonitorSlotsRef.current = resolvedMax;
+                setMaxMonitorSlots(resolvedMax);
+              }
               const resolvedMode = statusRes.mode ?? statusRes.account_mode;
               if (resolvedMode) setAccountMode(resolvedMode);
               if (typeof statusRes.balance === 'number') setBalance(statusRes.balance);
@@ -2209,6 +2702,17 @@ export default function App() {
               if (typeof statusRes.losses === 'number') setLosses(statusRes.losses);
               if (typeof statusRes.ties === 'number') setTies(statusRes.ties);
               if (statusRes.stop_reason) setStopReason(statusRes.stop_reason);
+
+              const hasInitialCandles =
+                Boolean(
+                  statusRes.candles_by_asset &&
+                    Object.keys(statusRes.candles_by_asset).length > 0,
+                ) ||
+                (Array.isArray(statusRes.candles) && statusRes.candles.length > 0) ||
+                (Array.isArray(statusRes.monitors) && statusRes.monitors.length > 0);
+              if (hasInitialCandles) {
+                needsFullStatusRef.current = false;
+              }
 
               hydrateMonitorsFromStatus(statusRes.monitors, {
                 asset: statusRes.asset,
@@ -2226,6 +2730,10 @@ export default function App() {
               setLastPollTime(nowTimeString());
 
               if (statusRes.monitoring) {
+                if (historySessionStartedAtMsRef.current === null) {
+                  historySessionStartedAtMsRef.current = 0;
+                  setHistorySessionStartedAtMs(0);
+                }
                 setMonitoring(true);
                 setConnectionState('monitoring');
                 if (statusRes.asset) {
@@ -2267,14 +2775,21 @@ export default function App() {
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Erro desconhecido ao tentar conectar ao backend.';
-      sessionTokenRef.current = null;
-      setConnected(false);
-      setMonitoring(false);
-      setBalance(null);
-      setCatalogSource('catalog');
-      setConnectionState('error');
-      setErrorMessage(msg);
-      appendLog('error', mode === 'simulation' ? 'SIMULADOR' : 'API', msg);
+      const isBusy503 = err instanceof ApiRequestError && err.status === 503;
+      if (isBusy503 && connectedRef.current) {
+        // HTTP 503: backend busy — preserve active connection state and show friendly message
+        setErrorMessage(msg);
+        appendLog('warning', 'API', msg);
+      } else {
+        sessionTokenRef.current = null;
+        setConnected(false);
+        setMonitoring(false);
+        setBalance(null);
+        setCatalogSource('catalog');
+        setConnectionState(isBusy503 ? 'disconnected' : 'error');
+        setErrorMessage(msg);
+        appendLog(isBusy503 ? 'warning' : 'error', mode === 'simulation' ? 'SIMULADOR' : 'API', msg);
+      }
     } finally {
       setConnecting(false);
     }
@@ -2287,6 +2802,7 @@ export default function App() {
     appendLog,
     hydrateMonitorsFromStatus,
     syncMergedSignalsState,
+    calibrateServerClock,
   ]);
 
   const handleDisconnect = useCallback(async () => {
@@ -2327,6 +2843,8 @@ export default function App() {
     setBalance(mode === 'simulation' ? 10000.0 : null);
     setAvailableAssets(buildSimulatedAssetCatalog(isSimulatedMarketOpen));
     setCatalogSource('catalog');
+    maxMonitorSlotsRef.current = MAX_MONITOR_SLOTS;
+    setMaxMonitorSlots(MAX_MONITOR_SLOTS);
     setSlotStatuses({});
     setExternalSingleAssetOnly(false);
     externalServerSingleAssetOnlyRef.current = false;
@@ -2338,6 +2856,11 @@ export default function App() {
     serverSignalsRef.current = [];
     clientSignalsRef.current = [];
     emittedClientSignalKeysRef.current.clear();
+    historySessionStartedAtMsRef.current = null;
+    setHistorySessionStartedAtMs(null);
+    excludedServerSignalIdsRef.current.clear();
+    setExcludedSignalsVersion((v) => v + 1);
+    setSignals([]);
     initialDiagnosticStateRef.current = 'none';
     lastBackendErrorRef.current = null;
     setConnectionState('disconnected');
@@ -2446,7 +2969,7 @@ export default function App() {
 
     const enabledSlots = slots
       .filter((s) => s.enabled && s.asset.trim().length > 0)
-      .slice(0, MAX_MONITOR_SLOTS);
+      .slice(0, maxMonitorSlotsRef.current);
 
     if (enabledSlots.length === 0) {
       const msg = 'Habilite pelo menos 1 ativo válido para iniciar o monitoramento.';
@@ -2491,7 +3014,7 @@ export default function App() {
       monitorPayloads.find((m) => m.id === selectedSlotRef.current?.id) ?? monitorPayloads[0];
     const uniqueAssets = Array.from(new Set(monitorPayloads.map((m) => m.asset))).slice(
       0,
-      MAX_MONITOR_SLOTS,
+      maxMonitorSlotsRef.current,
     );
     const isAutoTrade = autoTradeConfig.operationMode === 'auto_trade';
     const primaryExpiration = getExpirationMinutesForTimeframe(primary.timeframe);
@@ -2515,8 +3038,9 @@ export default function App() {
       telegram_chat_id: tgChatId,
     };
 
-    const backendStrategy: MonitorStartRequest['strategy'] =
-      primary.strategy === 'custom_backend' ? 'score_pro_v5' : primary.strategy;
+    const backendStrategy: MonitorStartRequest['strategy'] = mapStrategyForBackendStart(
+      primary.strategy,
+    );
 
     const backendRequestBody = {
       assets: uniqueAssets,
@@ -2540,6 +3064,21 @@ export default function App() {
 
     try {
       if (mode === 'simulation') {
+        // Reset session history to zero whenever Iniciar is pressed
+        simulatorRef.current.clearSignals();
+        clientSignalsRef.current = [];
+        emittedClientSignalKeysRef.current.clear();
+        excludedServerSignalIdsRef.current.clear();
+        setExcludedSignalsVersion((v) => v + 1);
+        const sessionStartMs = Date.now();
+        historySessionStartedAtMsRef.current = sessionStartMs;
+        setHistorySessionStartedAtMs(sessionStartMs);
+        setSignals([]);
+        setSessionPnl(0);
+        setWins(0);
+        setLosses(0);
+        setTies(0);
+
         const res = simulatorRef.current.startMonitor(simRequestBody);
         const initial = simulatorRef.current.pollStatus();
         hydrateMonitorsFromStatus(initial.status.monitors);
@@ -2555,10 +3094,14 @@ export default function App() {
           res.message || `Monitoramento 1s iniciado em ${monitorPayloads.length} ativo(s).`,
         );
       } else {
+        const preStartServerIds = new Set(serverSignalsRef.current.map((s) => s.id));
+        const sessionStartMs = getSyncedNowMs();
+
         externalServerSingleAssetOnlyRef.current = false;
         setExternalSingleAssetOnly(false);
         loggedAssetErrorsRef.current.clear();
         initialDiagnosticStateRef.current = 'none';
+        needsFullStatusRef.current = true;
         appendLog(
           'info',
           'API',
@@ -2571,7 +3114,18 @@ export default function App() {
           backendRequestBody,
           sessionTokenRef.current,
         );
+
+        // Reset session history to zero starting from this Iniciar click
+        clientSignalsRef.current = [];
+        emittedClientSignalKeysRef.current.clear();
+        excludedServerSignalIdsRef.current = preStartServerIds;
+        setExcludedSignalsVersion((v) => v + 1);
+        historySessionStartedAtMsRef.current = sessionStartMs;
+        setHistorySessionStartedAtMs(sessionStartMs);
+        setSignals([]);
+
         lastFocusedServerAssetRef.current = (res.asset || primary.asset).trim().toUpperCase();
+        needsFullStatusRef.current = true;
         setMonitoringStartedAtMs(Date.now());
         setMonitoringElapsedSec(0);
         setMonitoring(true);
@@ -2601,6 +3155,7 @@ export default function App() {
     formValues.telegramChatId,
     appendLog,
     hydrateMonitorsFromStatus,
+    getSyncedNowMs,
   ]);
 
   const handleFocusAssetOnServer = useCallback(
@@ -2635,9 +3190,10 @@ export default function App() {
         }
 
         // Legacy fallback only if server lacks POST /api/monitor/focus (HTTP 404)
+        const limit = maxMonitorSlotsRef.current;
         const enabledSlots = slotsRef.current
           .filter((s) => s.enabled && s.asset.trim().length > 0)
-          .slice(0, MAX_MONITOR_SLOTS);
+          .slice(0, limit);
         const scriptById = new Map(scriptsRef.current.map((sc) => [sc.id, sc]));
         const buildPayload = (slot: MonitorSlotConfig): MonitorSlotPayload => {
           const sc = scriptById.get(slot.scriptId) ?? scriptsRef.current[0];
@@ -2659,10 +3215,10 @@ export default function App() {
         const primary = buildPayload(targetSlot);
         const monitorPayloads = enabledSlots.some((s) => s.id === targetSlot.id)
           ? enabledSlots.map(buildPayload)
-          : [primary, ...enabledSlots.map(buildPayload)].slice(0, MAX_MONITOR_SLOTS);
+          : [primary, ...enabledSlots.map(buildPayload)].slice(0, limit);
         const uniqueAssets = Array.from(new Set(monitorPayloads.map((m) => m.asset))).slice(
           0,
-          MAX_MONITOR_SLOTS,
+          limit,
         );
 
         await backendApi.startMonitor(
@@ -2672,11 +3228,7 @@ export default function App() {
             focused_asset: primary.asset,
             asset: primary.asset,
             timeframe: primary.timeframe,
-            strategy: (primary.strategy === 'consecutive_candles'
-              ? 'consecutive_3'
-              : primary.strategy === 'custom_backend'
-                ? 'score_pro_v5'
-                : primary.strategy) as MonitorStartRequest['strategy'],
+            strategy: mapStrategyForBackendStart(primary.strategy),
             params: primary.params,
             script_name: primary.script_name,
             script_code: primary.script_code,
@@ -2901,9 +3453,14 @@ export default function App() {
       try {
         const currentUrl = backendUrlRef.current;
         const token = sessionTokenRef.current;
+        const useCompact = !needsFullStatusRef.current;
+        const focusedSym = selectedSlotRef.current?.asset?.trim().toUpperCase() || undefined;
 
         const [statusSettled, signalsSettled] = await Promise.allSettled([
-          backendApi.getStatus(currentUrl, token, BACKEND_POLL_TIMEOUT_MS),
+          backendApi.getStatus(currentUrl, token, BACKEND_POLL_TIMEOUT_MS, {
+            compact: useCompact,
+            focusedAsset: focusedSym,
+          }),
           backendApi.getSignals(currentUrl, token, BACKEND_POLL_TIMEOUT_MS),
         ]);
         if (cancelled) return;
@@ -2913,6 +3470,27 @@ export default function App() {
         }
 
         const statusRes = statusSettled.value;
+        calibrateServerClock(statusRes.server_time);
+        if (typeof statusRes.max_assets === 'number' && statusRes.max_assets >= 1) {
+          const resolvedMax = resolveMaxMonitorSlots(statusRes.max_assets);
+          if (resolvedMax !== maxMonitorSlotsRef.current) {
+            maxMonitorSlotsRef.current = resolvedMax;
+            setMaxMonitorSlots(resolvedMax);
+          }
+        }
+        if (!useCompact) {
+          const receivedCandles =
+            Boolean(
+              statusRes.candles_by_asset &&
+                Object.keys(statusRes.candles_by_asset).length > 0,
+            ) ||
+            (Array.isArray(statusRes.candles) && statusRes.candles.length > 0) ||
+            (Array.isArray(statusRes.monitors) && statusRes.monitors.length > 0);
+          if (receivedCandles) {
+            needsFullStatusRef.current = false;
+          }
+        }
+
         consecutivePollErrorsRef.current = 0;
         setLastPollTime(nowTimeString());
         setErrorMessage(null);
@@ -3077,7 +3655,7 @@ export default function App() {
 
                 const lastCandle = merged[merged.length - 1];
                 const secToClose = lastCandle
-                  ? getSecondsToCandleClose(lastCandle.to, Date.now(), target.timeframe)
+                  ? getSecondsToCandleClose(lastCandle.to, getSyncedNowMs(), target.timeframe)
                   : undefined;
 
                 for (const slot of target.slots) {
@@ -3137,7 +3715,11 @@ export default function App() {
         if (typeof statusRes.wins === 'number') setWins(statusRes.wins);
         if (typeof statusRes.losses === 'number') setLosses(statusRes.losses);
         if (typeof statusRes.ties === 'number') setTies(statusRes.ties);
-        if (statusRes.stop_reason) setStopReason(statusRes.stop_reason);
+        if (statusRes.stop_reason) {
+          setStopReason(statusRes.stop_reason);
+        } else if (statusRes.monitoring) {
+          setStopReason(null);
+        }
 
         if (statusRes.last_error && statusRes.last_error !== lastBackendErrorRef.current) {
           lastBackendErrorRef.current = statusRes.last_error;
@@ -3209,6 +3791,8 @@ export default function App() {
     dispatchClientLiveTrigger,
     resolvePendingClientSignals,
     syncMergedSignalsState,
+    calibrateServerClock,
+    getSyncedNowMs,
   ]);
 
   const handleClearSignals = useCallback(() => {
@@ -3229,20 +3813,50 @@ export default function App() {
   }, []);
 
   const focusedAsset = selectedLiveStatus?.asset ?? selectedSlot?.asset ?? '';
-  const focusedTimeframe = selectedLiveStatus?.timeframe ?? selectedSlot?.timeframe ?? 60;
+  const focusedTimeframe = selectedLiveStatus?.timeframe ?? globalTimeframe;
   const focusedCandles = selectedLiveStatus?.candles ?? [];
   const focusedLastCandle =
     selectedLiveStatus?.last_candle ?? focusedCandles[focusedCandles.length - 1];
   const focusedMarketOpen = selectedLiveStatus?.market_open;
+  const syncedTickMs = nowTickMs + Math.round(serverClockOffsetSecRef.current * 1000);
   const focusedSecondsToClose =
     monitoring && focusedMarketOpen !== false && focusedLastCandle
-      ? getSecondsToCandleClose(focusedLastCandle.to, nowTickMs, focusedTimeframe)
+      ? getSecondsToCandleClose(focusedLastCandle.to, syncedTickMs, focusedTimeframe)
       : selectedLiveStatus?.seconds_to_close;
-  const focusedScript = scripts.find((s) => s.id === selectedSlot?.scriptId);
+  const focusedScript = scripts.find((s) => s.id === globalScriptId);
   const activeMonitorCount = slots.filter((s) => s.enabled && s.asset.trim()).length;
+  const activeAssetSymbolsSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of slots) {
+      if (!s.enabled) continue;
+      const sym = s.asset.trim().toUpperCase();
+      if (sym) set.add(sym);
+    }
+    return set;
+  }, [slots]);
+
+  const sessionSignals = useMemo(
+    () =>
+      filterSessionSignals({
+        signals,
+        activeAssets: activeAssetSymbolsSet,
+        sessionStartedAtMs: historySessionStartedAtMs,
+        excludedSignalIds: excludedServerSignalIdsRef.current,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [signals, activeAssetSymbolsSet, historySessionStartedAtMs, excludedSignalsVersion],
+  );
+
+  const runningOrdersCount = useMemo(() => {
+    let total = 0;
+    for (const summary of getActiveRunningOrdersByAsset(sessionSignals).values()) {
+      total += summary.count;
+    }
+    return total;
+  }, [sessionSignals]);
 
   return (
-    <div className="min-h-screen bg-[#090D14] text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#070A10] text-slate-100 flex flex-col">
       <Header
         mode={mode}
         onModeChange={handleModeChange}
@@ -3256,154 +3870,252 @@ export default function App() {
         onSwitchToPractice={handleSwitchToPractice}
       />
 
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-5">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-5 xl:col-span-4 space-y-5">
-            <ConnectionPanel
-              mode={mode}
-              values={formValues}
-              onChange={updateFormValues}
-              connected={connected}
-              connecting={connecting}
-              requires2fa={requires2fa}
-              testingTelegram={testingTelegram}
-              detectingTelegram={detectingTelegram}
-              errorMessage={errorMessage}
-              infoMessage={infoMessage}
-              telegramFeedback={telegramFeedback}
-              onConnect={handleConnect}
-              onDisconnect={handleDisconnect}
-              onTestTelegram={handleTestTelegram}
-              onDetectTelegramChat={handleDetectTelegramChat}
-              onApplySuggestedChatId={handleApplySuggestedChatId}
-            />
-
-            <MonitorPanel
-              slots={slots}
-              slotStatuses={slotStatuses}
-              availableAssets={availableAssets}
-              catalogSource={catalogSource}
-              loadingAssets={loadingAssets}
-              autoTop10Enabled={autoTop10Enabled}
-              selectedSlotId={selectedSlot?.id ?? ''}
-              scripts={scripts}
-              connected={connected}
-              monitoring={monitoring}
-              actionPending={actionPending}
-              accountMode={accountMode}
-              autoTradeConfig={autoTradeConfig}
-              stopReason={stopReason}
-              onUpdateAutoTrade={updateAutoTradeConfig}
-              onToggleAutoTop10={setAutoTop10Enabled}
-              onApplyTop10Now={handleApplyTop10Now}
-              onSelectSlot={handleSelectSlot}
-              onAddSlot={handleAddSlot}
-              onReplaceSlotAsset={handleReplaceSlotAsset}
-              onRemoveSlot={handleRemoveSlot}
-              onUpdateSlot={handleUpdateSlot}
-              onRefreshAssets={handleRefreshAssets}
-              onOpenScripts={handleOpenScripts}
-              onStart={handleStartMonitor}
-              onStop={handleStopMonitor}
-            />
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-3 sm:px-6 pt-3 sm:pt-5 pb-24 lg:pb-6">
+        {/* Mobile Quick Action Bar on Chart Tab */}
+        <div className={`${activeMobileTab === 'chart' ? 'flex' : 'hidden'} lg:hidden items-center justify-between gap-2 mb-3`}>
+          <div className="min-w-0 flex-1">
+            <select
+              aria-label="Trocar ativo exibido no gráfico"
+              value={selectedSlot?.id ?? ''}
+              onChange={(e) => handleSelectSlot(e.target.value)}
+              className="w-full min-h-[44px] rounded-xl bg-[#101520] border border-slate-800 px-3 py-2 text-xs font-mono font-bold text-slate-100 focus:outline-none focus:border-blue-500"
+            >
+              {slots.length === 0 ? (
+                <option value="">Sem ativos</option>
+              ) : (
+                slots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.asset} · {formatTimeframeShort(s.timeframe)}
+                  </option>
+                ))
+              )}
+            </select>
           </div>
 
-          <div className="lg:col-span-7 xl:col-span-8 space-y-5 min-w-0">
-            <MultiAssetStrip
-              slots={slots}
-              slotStatuses={slotStatuses}
-              scripts={scripts}
-              selectedSlotId={selectedSlot?.id ?? ''}
-              monitoring={monitoring}
-              onSelectSlot={handleSelectSlot}
-            />
+          {!connected ? (
+            <button
+              type="button"
+              onClick={() => (mode === 'simulation' ? void handleConnect() : setActiveMobileTab('account'))}
+              className="min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Plug className="w-4 h-4" aria-hidden="true" />
+              {mode === 'simulation' ? 'Conectar' : 'Entrar'}
+            </button>
+          ) : monitoring ? (
+            <button
+              type="button"
+              onClick={handleStopMonitor}
+              disabled={actionPending}
+              className="min-h-[44px] px-4 rounded-xl bg-rose-500/20 border border-rose-500/50 text-xs font-bold text-rose-200 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Pause className="w-4 h-4" aria-hidden="true" />
+              Parar
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleStartMonitor}
+              disabled={actionPending || activeMonitorCount === 0}
+              className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-45"
+            >
+              <Play className="w-4 h-4 fill-current" aria-hidden="true" />
+              Iniciar
+            </button>
+          )}
+        </div>
 
-            <KpiCards
-              accountMode={accountMode}
-              balance={balance}
-              sessionPnl={sessionPnl}
-              wins={wins}
-              losses={losses}
-              ties={ties}
-              autoTrade={autoTradeConfig.operationMode === 'auto_trade'}
-              stopWin={autoTradeConfig.stopWin}
-              stopLoss={autoTradeConfig.stopLoss}
-              asset={focusedAsset}
-              timeframe={focusedTimeframe}
-              lastCandle={focusedLastCandle}
-              secondsToClose={focusedSecondsToClose}
-              marketOpen={focusedMarketOpen}
-              signals={signals}
-              monitoring={monitoring}
-              activeCount={activeMonitorCount}
-            />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
+          {/* Left Column (Desktop) / Account & Strategy Tabs (Mobile) */}
+          <div className="lg:col-span-5 xl:col-span-4 space-y-4 sm:space-y-5">
+            <div className={`${activeMobileTab === 'account' ? 'block' : 'hidden'} lg:block`}>
+              <ConnectionPanel
+                mode={mode}
+                values={formValues}
+                onChange={updateFormValues}
+                connected={connected}
+                connecting={connecting}
+                requires2fa={requires2fa}
+                testingTelegram={testingTelegram}
+                detectingTelegram={detectingTelegram}
+                errorMessage={errorMessage}
+                infoMessage={infoMessage}
+                telegramFeedback={telegramFeedback}
+                onConnect={handleConnect}
+                onDisconnect={handleDisconnect}
+                onTestTelegram={handleTestTelegram}
+                onDetectTelegramChat={handleDetectTelegramChat}
+                onApplySuggestedChatId={handleApplySuggestedChatId}
+                firebaseUser={firebaseUser}
+                firebaseAuthLoading={firebaseAuthLoading}
+                firebaseSyncStatus={firebaseSyncStatus}
+                firebaseSyncMessage={firebaseSyncMessage}
+                savedScriptsCount={scripts.length}
+                onFirebaseSignIn={handleFirebaseSignIn}
+                onFirebaseSignOut={handleFirebaseSignOut}
+                onSaveFirebaseVault={handleSaveFirebaseVault}
+              />
+            </div>
 
-            <CandleVisualizer
-              candles={focusedCandles}
-              plots={selectedLiveStatus?.plots}
-              shapes={selectedLiveStatus?.shapes}
-              signals={signals}
-              asset={focusedAsset}
-              timeframe={focusedTimeframe}
-              strategy={selectedSlot?.strategy ?? 'quadcode_script'}
-              consecutiveThreshold={selectedSlot?.consecutiveCandles ?? 3}
-              scriptName={selectedLiveStatus?.script_name || focusedScript?.shortName}
-              lastPattern={selectedLiveStatus?.last_pattern}
-              conditionsSummary={selectedLiveStatus?.conditions_summary}
-              closedCandleCount={selectedLiveStatus?.closed_candle_count}
-              totalLoadedCandles={selectedLiveStatus?.candle_count}
-              secondsToClose={focusedSecondsToClose}
-              monitoringElapsedSec={monitoringElapsedSec}
-              marketOpen={focusedMarketOpen}
-              assetError={selectedLiveStatus?.error}
-              monitoring={monitoring}
-              canSyncAssetOnServer={
-                mode === 'backend' &&
-                connected &&
-                externalSingleAssetOnly &&
-                Boolean(selectedSlot) &&
-                focusedCandles.length === 0
-              }
-              syncingAsset={actionPending}
-              onSyncAssetOnServer={
-                selectedSlot ? () => void handleFocusAssetOnServer(selectedSlot.id) : undefined
-              }
-            />
+            <div className={`${activeMobileTab === 'strategy' ? 'block' : 'hidden'} lg:block`}>
+              <MonitorPanel
+                slots={slots}
+                maxSlots={maxMonitorSlots}
+                slotStatuses={slotStatuses}
+                availableAssets={availableAssets}
+                catalogSource={catalogSource}
+                loadingAssets={loadingAssets}
+                autoTop10Enabled={autoTop10Enabled}
+                selectedSlotId={selectedSlot?.id ?? ''}
+                scripts={scripts}
+                globalTimeframe={globalTimeframe}
+                globalStrategy={globalStrategy}
+                globalScriptId={globalScriptId}
+                globalConsecutiveCandles={globalConsecutiveCandles}
+                connected={connected}
+                monitoring={monitoring}
+                actionPending={actionPending}
+                accountMode={accountMode}
+                autoTradeConfig={autoTradeConfig}
+                stopReason={stopReason}
+                onUpdateGlobalSettings={handleUpdateGlobalSettings}
+                onUpdateAutoTrade={updateAutoTradeConfig}
+                onToggleAutoTop10={setAutoTop10Enabled}
+                onApplyTop10Now={handleApplyTop10Now}
+                onSelectSlot={handleSelectSlot}
+                onAddSlot={handleAddSlot}
+                onReplaceSlotAsset={handleReplaceSlotAsset}
+                onRemoveSlot={handleRemoveSlot}
+                onUpdateSlot={handleUpdateSlot}
+                onRefreshAssets={handleRefreshAssets}
+                onOpenScripts={handleOpenScripts}
+                onStart={handleStartMonitor}
+                onStop={handleStopMonitor}
+              />
+            </div>
+          </div>
 
-            <SignalsTable
-              signals={signals}
-              canClear={mode === 'simulation'}
-              onClearSignals={handleClearSignals}
-            />
+          {/* Right Column (Desktop) / Chart, Assets+Orders & Logs Tabs (Mobile) */}
+          <div className="lg:col-span-7 xl:col-span-8 space-y-4 sm:space-y-5 min-w-0">
+            <div className={`${activeMobileTab === 'assets' ? 'block' : 'hidden'} lg:block space-y-4 sm:space-y-5`}>
+              <MultiAssetStrip
+                slots={slots}
+                maxSlots={maxMonitorSlots}
+                slotStatuses={slotStatuses}
+                availableAssets={availableAssets}
+                scripts={scripts}
+                signals={sessionSignals}
+                selectedSlotId={selectedSlot?.id ?? ''}
+                monitoring={monitoring}
+                globalTimeframe={globalTimeframe}
+                globalStrategy={globalStrategy}
+                globalScriptId={globalScriptId}
+                globalConsecutiveCandles={globalConsecutiveCandles}
+                onSelectSlot={handleSelectSlotFromMobileAssets}
+              />
 
-            <LogConsole logs={logs} onClear={handleClearLogs} />
+              <SignalsTable
+                signals={sessionSignals}
+                canClear={mode === 'simulation'}
+                onClearSignals={handleClearSignals}
+              />
+            </div>
+
+            <div className={`${activeMobileTab === 'chart' ? 'block' : 'hidden'} lg:block space-y-4 sm:space-y-5`}>
+              <CandleVisualizer
+                candles={focusedCandles}
+                plots={selectedLiveStatus?.plots}
+                shapes={selectedLiveStatus?.shapes}
+                signals={sessionSignals}
+                visibleBars={chartVisibleBars}
+                onChangeVisibleBars={(bars) => setChartVisibleBars(clampChartBars(bars))}
+                asset={focusedAsset}
+                timeframe={focusedTimeframe}
+                strategy={globalStrategy}
+                consecutiveThreshold={globalConsecutiveCandles}
+                scriptName={selectedLiveStatus?.script_name || focusedScript?.shortName}
+                lastPattern={selectedLiveStatus?.last_pattern}
+                conditionsSummary={selectedLiveStatus?.conditions_summary}
+                closedCandleCount={selectedLiveStatus?.closed_candle_count}
+                totalLoadedCandles={selectedLiveStatus?.candle_count}
+                secondsToClose={focusedSecondsToClose}
+                monitoringElapsedSec={monitoringElapsedSec}
+                marketOpen={focusedMarketOpen}
+                assetError={selectedLiveStatus?.error}
+                monitoring={monitoring}
+                canSyncAssetOnServer={
+                  mode === 'backend' &&
+                  connected &&
+                  externalSingleAssetOnly &&
+                  Boolean(selectedSlot) &&
+                  focusedCandles.length === 0
+                }
+                syncingAsset={actionPending}
+                onSyncAssetOnServer={
+                  selectedSlot ? () => void handleFocusAssetOnServer(selectedSlot.id) : undefined
+                }
+              />
+
+              <KpiCards
+                accountMode={accountMode}
+                balance={balance}
+                sessionPnl={sessionPnl}
+                wins={wins}
+                losses={losses}
+                ties={ties}
+                autoTrade={autoTradeConfig.operationMode === 'auto_trade'}
+                stopWin={autoTradeConfig.stopWin}
+                stopLoss={autoTradeConfig.stopLoss}
+                asset={focusedAsset}
+                timeframe={focusedTimeframe}
+                lastCandle={focusedLastCandle}
+                secondsToClose={focusedSecondsToClose}
+                marketOpen={focusedMarketOpen}
+                signals={sessionSignals}
+                monitoring={monitoring}
+                activeCount={activeMonitorCount}
+              />
+            </div>
+
+            <div className={`${activeMobileTab === 'history' ? 'block' : 'hidden'} lg:block space-y-4 sm:space-y-5`}>
+              <LogConsole logs={logs} onClear={handleClearLogs} />
+            </div>
           </div>
         </div>
       </main>
 
-      <footer className="border-t border-slate-800/70 py-3 px-4 sm:px-6 text-xs text-slate-500">
+      <footer className="hidden lg:block border-t border-slate-800/70 py-3 px-6 text-xs text-slate-500">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2">
           <span>
-            IQ Signal Monitor · Conta {accountMode} · Leitura em tempo real · Disparo no fechamento da vela · Até{' '}
-            {MAX_MONITOR_SLOTS} ativos
+            IQ Signal Monitor · Conta {accountMode} · Scripts JavaScript padronizados · Até {maxMonitorSlots} ativos
           </span>
           <span className="font-mono tabular-nums">
-            Última atualização da vela: {focusedLastCandle ? formatTime(focusedLastCandle.to) : '—'}
+            Última atualização: {focusedLastCandle ? formatTime(focusedLastCandle.to) : '—'}
           </span>
         </div>
       </footer>
+
+      <MobileBottomNav
+        activeTab={activeMobileTab}
+        onChangeTab={setActiveMobileTab}
+        assetsCount={activeMonitorCount}
+        signalsCount={sessionSignals.length}
+        runningOrdersCount={runningOrdersCount}
+        connected={connected}
+        cloudSignedIn={Boolean(firebaseUser)}
+      />
 
       <ScriptManagerModal
         open={scriptModalOpen}
         scripts={scripts}
         initialScriptId={scriptModalInitialId}
-        selectedSlotAsset={selectedSlot?.asset ?? ''}
+        totalSlotsCount={slots.length}
         monitoring={monitoring}
+        cloudSynced={Boolean(firebaseUser)}
         onClose={() => setScriptModalOpen(false)}
         onSaveScript={handleSaveScript}
         onCreateScript={handleCreateScript}
         onDeleteScript={handleDeleteScript}
-        onApplyToSelectedSlot={handleApplyScriptToSelectedSlot}
+        onApplyToAllSlots={handleApplyScriptToAllSlots}
         onValidateScript={handleValidateScript}
       />
 

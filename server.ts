@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { selectTop10VolatileBestRated } from './src/core/assetCatalog.ts';
-import { evaluateQuadCodeScript } from './src/core/quadcodeEngine.ts';
+import { filterOtcAssets, selectTop10VolatileBestRated } from './src/core/assetCatalog.ts';
+import { evaluateStrategyScript } from './src/core/jsScriptEngine.ts';
 import { generateSyntheticCandles } from './src/core/simulator.ts';
 import {
   detectTelegramChats,
@@ -167,7 +167,7 @@ function parseMonitorPayloads(
       ? (rawStrategy as StrategyType)
       : 'sma100_macd_rsi';
 
-    if (!asset || !/^[A-Z0-9._-]{2,24}$/.test(asset)) {
+    if (!asset || !/^[A-Z0-9._/:&+ -]{2,36}$/.test(asset)) {
       return { ok: false, error: `Ativo inválido no slot ${i + 1}: "${asset || '(vazio)'}".` };
     }
     if (!ALLOWED_TIMEFRAMES.has(timeframe)) {
@@ -248,6 +248,7 @@ async function createServer() {
       status: 'healthy',
       read_only: false,
       default_account_mode: 'PRACTICE',
+      max_assets: MAX_MONITOR_SLOTS,
       max_monitors: MAX_MONITOR_SLOTS,
       poll_interval_ms: 1000,
       trigger_mode: 'candle_close',
@@ -446,9 +447,10 @@ async function createServer() {
       return;
     }
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-    const assets = forceRefresh
+    const rawAssets = forceRefresh
       ? await found.session.refreshCatalog()
       : found.session.getAvailableAssets();
+    const assets = filterOtcAssets(rawAssets);
     const top10 = selectTop10VolatileBestRated(assets, MAX_MONITOR_SLOTS);
     const openCount = assets.filter((a) => a.is_open).length;
 
@@ -605,7 +607,7 @@ async function createServer() {
       source = 'synthetic_backtest';
     }
 
-    const result = evaluateQuadCodeScript(code, candles);
+    const result = evaluateStrategyScript(code, candles);
     const slimResult = {
       ...result,
       plots: result.plots.map((p) => ({ ...p, values: p.values.slice(-36) })),
